@@ -21,7 +21,6 @@ func makeAppleSquirclePath(in rect: CGRect) -> CGPath {
     let w = rect.width
     let h = rect.height
     let r = min(w, h) * 0.225
-    // Continuous corner factor (~1.528665 extends tangent cleanly along straight edges)
     let ext = r * 1.528665
     let c1 = r * 1.088493
     let c2 = r * 0.868407
@@ -31,9 +30,7 @@ func makeAppleSquirclePath(in rect: CGRect) -> CGPath {
     let c6 = r * 0.074911
 
     let p = CGMutablePath()
-    // Start top-left straight edge
     p.move(to: CGPoint(x: x + ext, y: y + h))
-    // Top edge -> top-right corner
     p.addLine(to: CGPoint(x: x + w - ext, y: y + h))
     p.addCurve(to: CGPoint(x: x + w - c3, y: y + h - c6),
                control1: CGPoint(x: x + w - c1, y: y + h),
@@ -45,7 +42,6 @@ func makeAppleSquirclePath(in rect: CGRect) -> CGPath {
                control1: CGPoint(x: x + w, y: y + h - c2),
                control2: CGPoint(x: x + w, y: y + h - c1))
 
-    // Right edge -> bottom-right corner
     p.addLine(to: CGPoint(x: x + w, y: y + ext))
     p.addCurve(to: CGPoint(x: x + w - c6, y: y + c3),
                control1: CGPoint(x: x + w, y: y + c1),
@@ -57,7 +53,6 @@ func makeAppleSquirclePath(in rect: CGRect) -> CGPath {
                control1: CGPoint(x: x + w - c2, y: y),
                control2: CGPoint(x: x + w - c1, y: y))
 
-    // Bottom edge -> bottom-left corner
     p.addLine(to: CGPoint(x: x + ext, y: y))
     p.addCurve(to: CGPoint(x: x + c3, y: y + c6),
                control1: CGPoint(x: x + c1, y: y),
@@ -69,7 +64,6 @@ func makeAppleSquirclePath(in rect: CGRect) -> CGPath {
                control1: CGPoint(x: x, y: y + c2),
                control2: CGPoint(x: x, y: y + c1))
 
-    // Left edge -> top-left corner
     p.addLine(to: CGPoint(x: x, y: y + h - ext))
     p.addCurve(to: CGPoint(x: x + c6, y: y + h - c3),
                control1: CGPoint(x: x, y: y + h - c1),
@@ -84,14 +78,13 @@ func makeAppleSquirclePath(in rect: CGRect) -> CGPath {
     return p
 }
 
-/// Smooth rounded trapezoid for the right lens cone of an Apple FaceTime-style camera glyph.
+/// Smooth rounded trapezoid for the right lens cone of a flat macOS SF-Symbol camera glyph.
 func makeRoundedConePath(in tile: CGRect) -> CGPath {
     let tx = tile.minX
     let ty = tile.minY
     let tw = tile.width
     let th = tile.height
 
-    // Intentional crisp Apple SF-Symbol separation gap from camera body (0.625 -> 0.652)
     let leftX = tx + tw * 0.652
     let rightX = tx + tw * 0.840
     let midY = ty + th * 0.50
@@ -133,7 +126,7 @@ func renderIcon(size: Int) -> Data {
     ctx.setShouldAntialias(true)
     ctx.interpolationQuality = .high
 
-    // Canonical Apple HIG macOS icon tile: 824 / 1024 (~9.76% margin)
+    // Canonical Apple HIG macOS icon tile: 824 / 1024
     let margin = s * 0.09765625
     let tile = CGRect(x: margin, y: margin, width: s - margin * 2, height: s - margin * 2)
     let tilePath = makeAppleSquirclePath(in: tile)
@@ -143,14 +136,14 @@ func renderIcon(size: Int) -> Data {
     ctx.setShadow(
         offset: CGSize(width: 0, height: -s * 0.014),
         blur: s * 0.028,
-        color: color(0, 0, 0, 0.28)
+        color: color(0, 0, 0, 0.24)
     )
     ctx.addPath(tilePath)
-    ctx.setFillColor(color(0.05, 0.45, 0.96, 1))
+    ctx.setFillColor(color(1, 1, 1, 1))
     ctx.fillPath()
     ctx.restoreGState()
 
-    // 2. Vibrant first-party macOS System Blue gradient tile (Mail / Safari / App Store family)
+    // 2. Clean pure white macOS tile (subtle bottom luminance falloff like Apple Home / Photos / Calendar)
     ctx.saveGState()
     ctx.addPath(tilePath)
     ctx.clip()
@@ -158,11 +151,10 @@ func renderIcon(size: Int) -> Data {
     if let bgGrad = CGGradient(
         colorsSpace: cs,
         colors: [
-            color(0.28, 0.77, 1.00), // luminous sky blue top
-            color(0.06, 0.54, 1.00), // Apple systemBlue mid
-            color(0.02, 0.35, 0.88)  // rich cobalt bottom
+            color(1.00, 1.00, 1.00),
+            color(0.975, 0.980, 0.990)
         ] as CFArray,
-        locations: [0.0, 0.50, 1.0]
+        locations: [0.0, 1.0]
     ) {
         ctx.drawLinearGradient(
             bgGrad,
@@ -172,20 +164,8 @@ func renderIcon(size: Int) -> Data {
         )
     }
 
-    // Subtle top ambient light falloff (authentic macOS icon gloss without artificial border)
-    if let topGlow = CGGradient(
-        colorsSpace: cs,
-        colors: [
-            color(1, 1, 1, 0.26),
-            color(1, 1, 1, 0.0)
-        ] as CFArray,
-        locations: [0.0, 1.0]
-    ) {
-        let p = CGPoint(x: tile.midX, y: tile.maxY + tile.height * 0.05)
-        ctx.drawRadialGradient(topGlow, startCenter: p, startRadius: 0, endCenter: p, endRadius: tile.width * 0.75, options: [])
-    }
-
-    // 3. Tactile 3D Apple-style pure white video camera glyph (FaceTime / Continuity Camera DNA)
+    // 3. Crisp flat Apple System Blue (#007AFF) video camera glyph
+    let appleBlue = color(0.0, 0.478, 1.0, 1.0)
     let bodyRect = CGRect(
         x: tile.minX + tile.width * 0.160,
         y: tile.minY + tile.height * 0.295,
@@ -200,143 +180,26 @@ func renderIcon(size: Int) -> Data {
     )
     let conePath = makeRoundedConePath(in: tile)
 
-    // Combined soft tinted blue drop shadow under white camera glyph
-    ctx.saveGState()
-    ctx.setShadow(
-        offset: CGSize(width: 0, height: -s * 0.020),
-        blur: s * 0.040,
-        color: color(0.0, 0.14, 0.45, 0.36)
-    )
-    ctx.setFillColor(color(1, 1, 1, 1))
+    ctx.setFillColor(appleBlue)
     ctx.addPath(bodyPath)
     ctx.fillPath()
     ctx.addPath(conePath)
     ctx.fillPath()
-    ctx.restoreGState()
 
-    // Subtle silky pearl vertical shading on white camera body
-    ctx.saveGState()
-    ctx.addPath(bodyPath)
-    ctx.clip()
-    if let glyphGrad = CGGradient(
-        colorsSpace: cs,
-        colors: [
-            color(1.00, 1.00, 1.00),
-            color(0.95, 0.975, 1.00),
-            color(0.86, 0.92, 0.99)
-        ] as CFArray,
-        locations: [0.0, 0.58, 1.0]
-    ) {
-        ctx.drawLinearGradient(
-            glyphGrad,
-            start: CGPoint(x: bodyRect.midX, y: bodyRect.maxY),
-            end: CGPoint(x: bodyRect.midX, y: bodyRect.minY),
-            options: []
-        )
-    }
-    ctx.restoreGState()
-
-    // Matching pearl vertical shading on lens cone
-    ctx.saveGState()
-    ctx.addPath(conePath)
-    ctx.clip()
-    if let coneGrad = CGGradient(
-        colorsSpace: cs,
-        colors: [
-            color(1.00, 1.00, 1.00),
-            color(0.93, 0.965, 1.00),
-            color(0.83, 0.90, 0.985)
-        ] as CFArray,
-        locations: [0.0, 0.55, 1.0]
-    ) {
-        ctx.drawLinearGradient(
-            coneGrad,
-            start: CGPoint(x: tile.midX, y: bodyRect.maxY),
-            end: CGPoint(x: tile.midX, y: bodyRect.minY),
-            options: []
-        )
-    }
-    ctx.restoreGState()
-
-    // 4. Clean minimalist optical lens cutout inside the white camera body
-    let lensCenter = CGPoint(x: bodyRect.midX - bodyRect.width * 0.03, y: bodyRect.midY)
-    let lensR = bodyRect.height * 0.255
+    // Minimal clean white optical lens cutout inside camera body
+    let lensCenter = CGPoint(x: bodyRect.midX, y: bodyRect.midY)
+    let lensR = bodyRect.height * 0.24
     let lensRect = CGRect(x: lensCenter.x - lensR, y: lensCenter.y - lensR, width: lensR * 2, height: lensR * 2)
+    ctx.setFillColor(color(1, 1, 1, 1))
+    ctx.fillEllipse(in: lensRect)
 
-    ctx.saveGState()
-    ctx.addEllipse(in: lensRect)
-    ctx.clip()
-    if let lensGrad = CGGradient(
-        colorsSpace: cs,
-        colors: [
-            color(0.03, 0.34, 0.84),
-            color(0.14, 0.62, 1.00)
-        ] as CFArray,
-        locations: [0.0, 1.0]
-    ) {
-        ctx.drawLinearGradient(
-            lensGrad,
-            start: CGPoint(x: lensCenter.x, y: lensRect.maxY),
-            end: CGPoint(x: lensCenter.x, y: lensRect.minY),
-            options: []
-        )
-    }
-    // Delicate specular lens dot
-    let glintR = lensR * 0.24
-    ctx.setFillColor(color(1, 1, 1, 0.72))
-    ctx.fillEllipse(in: CGRect(x: lensCenter.x - lensR * 0.36 - glintR, y: lensCenter.y + lensR * 0.32 - glintR, width: glintR * 2, height: glintR * 2))
+    // Subtle hairline edge so white tile stays crisp on light wallpapers & Finder windows
+    ctx.addPath(tilePath)
+    ctx.setStrokeColor(color(0, 0, 0, 0.06))
+    ctx.setLineWidth(max(1.0, s * 0.004))
+    ctx.strokePath()
+
     ctx.restoreGState()
-
-    // 5. Crisp Apple-green Live status dot tucked cleanly in upper-right of camera body
-    let dotR = tile.width * 0.034
-    let dotCenter = CGPoint(x: bodyRect.maxX - bodyRect.width * 0.165, y: bodyRect.maxY - bodyRect.height * 0.19)
-    let dotRect = CGRect(x: dotCenter.x - dotR, y: dotCenter.y - dotR, width: dotR * 2, height: dotR * 2)
-
-    ctx.saveGState()
-    ctx.addEllipse(in: dotRect)
-    ctx.clip()
-    if let greenGrad = CGGradient(
-        colorsSpace: cs,
-        colors: [
-            color(0.32, 0.90, 0.48),
-            color(0.16, 0.75, 0.34)
-        ] as CFArray,
-        locations: [0.0, 1.0]
-    ) {
-        ctx.drawLinearGradient(
-            greenGrad,
-            start: CGPoint(x: dotCenter.x, y: dotRect.maxY),
-            end: CGPoint(x: dotCenter.x, y: dotRect.minY),
-            options: []
-        )
-    }
-    ctx.restoreGState()
-
-    // Ultra-subtle top inner specular bevel (authentic Apple HIG top-edge sheen, no hard outline)
-    ctx.saveGState()
-    let bevelPath = makeAppleSquirclePath(in: tile.insetBy(dx: max(0.5, s * 0.002), dy: max(0.5, s * 0.002)))
-    ctx.addPath(bevelPath)
-    ctx.setLineWidth(max(1.0, s * 0.006))
-    ctx.replacePathWithStrokedPath()
-    ctx.clip()
-    if let rimGrad = CGGradient(
-        colorsSpace: cs,
-        colors: [
-            color(1, 1, 1, 0.35),
-            color(1, 1, 1, 0.0)
-        ] as CFArray,
-        locations: [0.0, 0.25]
-    ) {
-        ctx.drawLinearGradient(
-            rimGrad,
-            start: CGPoint(x: tile.midX, y: tile.maxY),
-            end: CGPoint(x: tile.midX, y: tile.minY),
-            options: []
-        )
-    }
-    ctx.restoreGState()
-
-    ctx.restoreGState() // end tile clip
 
     guard let cgImage = ctx.makeImage() else {
         fatalError("Failed to create CGImage")
