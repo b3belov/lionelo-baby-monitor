@@ -369,9 +369,146 @@ private final class VolumeMeterSlider: NSControl {
     }
 }
 
+/// Native macOS press-and-hold directional button with guaranteed mouse-up tracking.
+private final class PTZHoldButton: NSView {
+    let direction: PTZDirection?
+    private let symbolName: String
+    private let symbolPointSize: CGFloat
+    var onPressStart: (() -> Void)?
+    var onPressEnd: (() -> Void)?
+    var onTap: (() -> Void)?
+
+    var isPressed: Bool = false {
+        didSet {
+            if isPressed != oldValue { needsDisplay = true }
+        }
+    }
+    var isHovered: Bool = false {
+        didSet {
+            if isHovered != oldValue { needsDisplay = true }
+        }
+    }
+    var isEnabled: Bool = true {
+        didSet { needsDisplay = true }
+    }
+
+    private var tracking: NSTrackingArea?
+
+    init(direction: PTZDirection?, symbol: String, pointSize: CGFloat = 15, tooltip: String) {
+        self.direction = direction
+        self.symbolName = symbol
+        self.symbolPointSize = pointSize
+        super.init(frame: .zero)
+        self.toolTip = tooltip
+        self.wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let insetRect = bounds.insetBy(dx: 1, dy: 1)
+        let circle = NSBezierPath(ovalIn: insetRect)
+
+        let bgColor: NSColor
+        if !isEnabled {
+            bgColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.35)
+        } else if isPressed {
+            bgColor = NSColor.controlAccentColor
+        } else if isHovered {
+            bgColor = NSColor.controlAccentColor.withAlphaComponent(0.18)
+        } else if direction == nil {
+            bgColor = NSColor.tertiaryLabelColor.withAlphaComponent(0.18)
+        } else {
+            bgColor = NSColor.controlBackgroundColor.withAlphaComponent(0.9)
+        }
+        bgColor.setFill()
+        circle.fill()
+
+        let strokeColor: NSColor = isPressed
+            ? NSColor.controlAccentColor
+            : NSColor.separatorColor.withAlphaComponent(0.6)
+        strokeColor.setStroke()
+        circle.lineWidth = 0.75
+        circle.stroke()
+
+        let config = NSImage.SymbolConfiguration(pointSize: symbolPointSize, weight: .semibold)
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: toolTip)?
+            .withSymbolConfiguration(config) {
+            let tint: NSColor
+            if !isEnabled {
+                tint = .tertiaryLabelColor
+            } else if isPressed {
+                tint = .white
+            } else if direction == nil {
+                tint = .secondaryLabelColor
+            } else {
+                tint = .labelColor
+            }
+
+            let size = img.size
+            let drawRect = NSRect(
+                x: (bounds.width - size.width) / 2,
+                y: (bounds.height - size.height) / 2,
+                width: size.width,
+                height: size.height
+            )
+            let tinted = NSImage(size: size, flipped: false) { rect in
+                img.draw(in: rect)
+                tint.set()
+                rect.fill(using: .sourceAtop)
+                return true
+            }
+            tinted.draw(in: drawRect)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        isPressed = true
+        if direction != nil {
+            onPressStart?()
+        } else {
+            onTap?()
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isPressed else { return }
+        isPressed = false
+        if direction != nil {
+            onPressEnd?()
+        }
+    }
+}
+
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UNUserNotificationCenterDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, NSToolbarDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UNUserNotificationCenterDelegate {
     private let manager = Go2RtcManager()
+    private let ptzController = TuyaPTZController()
     private var connectSheet: ConnectSheetController?
 
     private var window: NSWindow!
@@ -406,6 +543,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var volumeMeterSlider: VolumeMeterSlider!
     private var alertsBtn: NSButton!
     private var alertsPopover: NSPopover!
+    private var ptzBtn: NSButton!
+    private var ptzPopover: NSPopover!
+    private var ptzStatusLabel: NSTextField!
+    private var ptzInvertSwitch: NSSwitch!
+    private var ptzDirButtons: [PTZDirection: PTZHoldButton] = [:]
+    private var ptzStopButton: PTZHoldButton!
     private var soundAlertSwitch: NSSwitch!
     private var soundMeterSlider: ThresholdMeterSlider!
     private var soundThresholdValueLabel: NSTextField!
@@ -457,6 +600,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var lastMotionNotificationAt: Date = .distantPast
 
     private var alertChimeEnabled = true
+    private var ptzInvertControls = false
+    private var ptzStatus: PTZStatus = .idle
+    private var ptzPressStartedAt: Date?
+    private var ptzDelayedStopWork: DispatchWorkItem?
+    private var ptzMotionSuppressUntil: Date = .distantPast
+    private var activeArrowKeyCode: UInt16?
+    private var keyEventMonitor: Any?
 
     private var statusKind = "idle"
     private var statusText = "Starting…"
@@ -488,19 +638,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         NSApp.setActivationPolicy(.regular)
         UNUserNotificationCenter.current().delegate = self
         loadSavedAlertPreferences()
+        ptzController.onStatusChange = { [weak self] status in
+            self?.handlePtzStatusChange(status)
+        }
         setupMainMenu()
         setupStatusBar()
         setupWindow()
+        installArrowKeyMonitor()
         requestNotificationPermission()
 
         connectSheet = ConnectSheetController(
             manager: manager,
             onConnected: { [weak self] _ in
                 self?.activeCameraIndex = 0
+                self?.ptzController.resetCache()
                 self?.syncCameraUI(reloadStream: true)
             },
             onDisconnected: { [weak self] in
                 self?.activeCameraIndex = 0
+                self?.ptzController.resetCache()
                 self?.syncCameraUI(reloadStream: true)
             }
         )
@@ -521,7 +677,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func applicationWillTerminate(_ notification: Notification) {
         isQuitting = true
+        if let monitor = keyEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyEventMonitor = nil
+        }
+        ptzController.disconnect()
         manager.stop()
+    }
+
+    func applicationWillResignActive(_ notification: Notification) {
+        stopPtzImmediately()
     }
 
     private func bootGo2rtc() async {
@@ -733,7 +898,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         volumeMeterSlider.isMuted = muted
         volumeMeterSlider.toolTip = "Volume & live nursery audio level"
         volumeMeterSlider.translatesAutoresizingMaskIntoConstraints = false
-        volumeMeterSlider.widthAnchor.constraint(equalToConstant: 136).isActive = true
+        volumeMeterSlider.widthAnchor.constraint(equalToConstant: 124).isActive = true
         volumeMeterSlider.onVolumeChanged = { [weak self] value in
             self?.applyVolumeChange(Int(value))
         }
@@ -750,6 +915,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         alertsBtn.action = #selector(toggleAlertsPopover)
 
         buildAlertsPopover()
+
+        ptzBtn = NSButton(frame: .zero)
+        ptzBtn.bezelStyle = .rounded
+        ptzBtn.image = NSImage(systemSymbolName: "dpad.fill", accessibilityDescription: "Pan & Tilt")
+            ?? NSImage(systemSymbolName: "arrow.up.and.down.and.arrow.left.and.right", accessibilityDescription: "Pan & Tilt")
+        ptzBtn.imagePosition = .imageLeading
+        ptzBtn.title = "Move"
+        ptzBtn.toolTip = "Pan & Tilt Camera (Arrow Keys)"
+        ptzBtn.target = self
+        ptzBtn.action = #selector(togglePtzPopover)
+
+        buildPtzPopover()
 
         let div2 = makeVerticalSeparator()
 
@@ -772,7 +949,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let row = NSStackView(views: [
             muteBtn, volumeMeterSlider,
             div1,
-            alertsBtn,
+            alertsBtn, ptzBtn,
             flexSpacer,
             div2,
             snapshotBtn, fullscreenBtn, reconnectBtn, rtspBtn
@@ -920,6 +1097,133 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         alertsPopover = NSPopover()
         alertsPopover.contentViewController = vc
         alertsPopover.behavior = .transient
+    }
+
+    private func buildPtzPopover() {
+        let vc = NSViewController()
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 232, height: 274))
+        root.translatesAutoresizingMaskIntoConstraints = false
+
+        let header = NSTextField(labelWithString: "Pan & Tilt")
+        header.font = .systemFont(ofSize: 13.5, weight: .semibold)
+
+        // Circular native D-pad well
+        let padSize: CGFloat = 148
+        let padContainer = NSView()
+        padContainer.translatesAutoresizingMaskIntoConstraints = false
+        padContainer.wantsLayer = true
+        padContainer.layer?.cornerRadius = padSize / 2
+        padContainer.layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.35).cgColor
+
+        func makeDirButton(_ dir: PTZDirection, symbol: String) -> PTZHoldButton {
+            let btn = PTZHoldButton(direction: dir, symbol: symbol, pointSize: 15, tooltip: "Hold to move \(dir.label)")
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            btn.onPressStart = { [weak self] in self?.beginPtzMove(dir) }
+            btn.onPressEnd = { [weak self] in self?.endPtzMove() }
+            ptzDirButtons[dir] = btn
+            return btn
+        }
+
+        let upBtn = makeDirButton(.up, symbol: "chevron.up")
+        let downBtn = makeDirButton(.down, symbol: "chevron.down")
+        let leftBtn = makeDirButton(.left, symbol: "chevron.left")
+        let rightBtn = makeDirButton(.right, symbol: "chevron.right")
+
+        ptzStopButton = PTZHoldButton(direction: nil, symbol: "stop.fill", pointSize: 11, tooltip: "Stop movement")
+        ptzStopButton.translatesAutoresizingMaskIntoConstraints = false
+        ptzStopButton.onTap = { [weak self] in self?.stopPtzImmediately() }
+
+        for view in [upBtn, downBtn, leftBtn, rightBtn, ptzStopButton!] {
+            padContainer.addSubview(view)
+        }
+
+        let dirSize: CGFloat = 40
+        let stopSize: CGFloat = 34
+        let edgeInset: CGFloat = 8
+        NSLayoutConstraint.activate([
+            padContainer.widthAnchor.constraint(equalToConstant: padSize),
+            padContainer.heightAnchor.constraint(equalToConstant: padSize),
+
+            upBtn.widthAnchor.constraint(equalToConstant: dirSize),
+            upBtn.heightAnchor.constraint(equalToConstant: dirSize),
+            upBtn.centerXAnchor.constraint(equalTo: padContainer.centerXAnchor),
+            upBtn.topAnchor.constraint(equalTo: padContainer.topAnchor, constant: edgeInset),
+
+            downBtn.widthAnchor.constraint(equalToConstant: dirSize),
+            downBtn.heightAnchor.constraint(equalToConstant: dirSize),
+            downBtn.centerXAnchor.constraint(equalTo: padContainer.centerXAnchor),
+            downBtn.bottomAnchor.constraint(equalTo: padContainer.bottomAnchor, constant: -edgeInset),
+
+            leftBtn.widthAnchor.constraint(equalToConstant: dirSize),
+            leftBtn.heightAnchor.constraint(equalToConstant: dirSize),
+            leftBtn.centerYAnchor.constraint(equalTo: padContainer.centerYAnchor),
+            leftBtn.leadingAnchor.constraint(equalTo: padContainer.leadingAnchor, constant: edgeInset),
+
+            rightBtn.widthAnchor.constraint(equalToConstant: dirSize),
+            rightBtn.heightAnchor.constraint(equalToConstant: dirSize),
+            rightBtn.centerYAnchor.constraint(equalTo: padContainer.centerYAnchor),
+            rightBtn.trailingAnchor.constraint(equalTo: padContainer.trailingAnchor, constant: -edgeInset),
+
+            ptzStopButton.widthAnchor.constraint(equalToConstant: stopSize),
+            ptzStopButton.heightAnchor.constraint(equalToConstant: stopSize),
+            ptzStopButton.centerXAnchor.constraint(equalTo: padContainer.centerXAnchor),
+            ptzStopButton.centerYAnchor.constraint(equalTo: padContainer.centerYAnchor)
+        ])
+
+        ptzStatusLabel = NSTextField(labelWithString: "Local Wi-Fi · Ready")
+        ptzStatusLabel.font = .systemFont(ofSize: 11, weight: .regular)
+        ptzStatusLabel.textColor = .secondaryLabelColor
+        ptzStatusLabel.alignment = .center
+        ptzStatusLabel.lineBreakMode = .byTruncatingTail
+
+        let sep = NSBox()
+        sep.boxType = .separator
+
+        ptzInvertSwitch = NSSwitch()
+        ptzInvertSwitch.controlSize = .small
+        ptzInvertSwitch.state = ptzInvertControls ? .on : .off
+        ptzInvertSwitch.target = self
+        ptzInvertSwitch.action = #selector(ptzInvertSwitchChanged)
+
+        let invertTitle = NSTextField(labelWithString: "Invert Controls")
+        invertTitle.font = .systemFont(ofSize: 12)
+        invertTitle.textColor = .secondaryLabelColor
+        let invertSpacer = NSView()
+        invertSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let invertRow = NSStackView(views: [invertTitle, invertSpacer, ptzInvertSwitch])
+        invertRow.orientation = .horizontal
+        invertRow.alignment = .centerY
+
+        let hint = NSTextField(labelWithString: "Hold buttons or use Arrow keys")
+        hint.font = .systemFont(ofSize: 11)
+        hint.textColor = .tertiaryLabelColor
+        hint.alignment = .center
+
+        let stack = NSStackView(views: [header, padContainer, ptzStatusLabel, sep, invertRow, hint])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            root.widthAnchor.constraint(equalToConstant: 232),
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+            header.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
+            ptzStatusLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            invertRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            hint.widthAnchor.constraint(equalTo: stack.widthAnchor)
+        ])
+
+        vc.view = root
+        ptzPopover = NSPopover()
+        ptzPopover.contentViewController = vc
+        ptzPopover.behavior = .transient
+        ptzPopover.delegate = self
     }
 
     private func makeBarIconButton(symbol: String, tooltip: String, action: Selector) -> NSButton {
@@ -1250,6 +1554,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         miniBtn.isEnabled = configured
         muteBtn.isEnabled = configured
         volumeMeterSlider.isEnabled = configured
+        ptzBtn.isEnabled = configured
         snapshotBtn.isEnabled = configured
         fullscreenBtn.isEnabled = configured
         reconnectBtn.isEnabled = configured
@@ -1389,9 +1694,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if isQuitting { return true }
+        stopPtzImmediately()
         window.orderOut(nil)
         updateMenuBarUI()
         return false
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        stopPtzImmediately()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        if (notification.object as? NSPopover) === ptzPopover {
+            stopPtzImmediately()
+        }
     }
 
     private func showMainWindow() {
@@ -1406,6 +1722,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let idx = cameraPopup.indexOfSelectedItem
         guard idx >= 0 && idx < manager.state.cameras.count else { return }
         activeCameraIndex = idx
+        stopPtzImmediately()
+        ptzController.disconnect()
         syncCameraUI(reloadStream: true)
     }
 
@@ -1554,6 +1872,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         if d.object(forKey: "AlertChimeEnabled") != nil {
             alertChimeEnabled = d.bool(forKey: "AlertChimeEnabled")
         }
+        ptzInvertControls = d.bool(forKey: "PTZInvertControls")
     }
 
     private func saveAlertPreferences() {
@@ -1563,13 +1882,161 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         d.set(soundThreshold, forKey: "AlertSoundThreshold")
         d.set(motionThreshold, forKey: "AlertMotionThreshold")
         d.set(alertChimeEnabled, forKey: "AlertChimeEnabled")
+        d.set(ptzInvertControls, forKey: "PTZInvertControls")
     }
 
     @objc private func toggleAlertsPopover() {
         if alertsPopover.isShown {
             alertsPopover.performClose(nil)
         } else {
+            if ptzPopover.isShown { ptzPopover.performClose(nil) }
             alertsPopover.show(relativeTo: alertsBtn.bounds, of: alertsBtn, preferredEdge: .maxY)
+        }
+    }
+
+    @objc private func togglePtzPopover() {
+        if ptzPopover.isShown {
+            ptzPopover.performClose(nil)
+        } else {
+            if alertsPopover.isShown { alertsPopover.performClose(nil) }
+            ptzPopover.show(relativeTo: ptzBtn.bounds, of: ptzBtn, preferredEdge: .maxY)
+            ptzController.prepare(credentials: activeCameraCredentials)
+        }
+    }
+
+    @objc private func ptzInvertSwitchChanged() {
+        ptzInvertControls = (ptzInvertSwitch.state == .on)
+        saveAlertPreferences()
+    }
+
+    private var activeCameraCredentials: TuyaStreamCredentials? {
+        guard let cam = activeCamera else { return nil }
+        return manager.credentials(for: cam.deviceId)
+    }
+
+    private func beginPtzMove(_ direction: PTZDirection) {
+        guard let creds = activeCameraCredentials else {
+            handlePtzStatusChange(.error("Sign in to Tuya Smart first"))
+            return
+        }
+        ptzDelayedStopWork?.cancel()
+        ptzDelayedStopWork = nil
+        ptzPressStartedAt = Date()
+        ptzMotionSuppressUntil = .distantFuture
+        for (dir, btn) in ptzDirButtons {
+            btn.isPressed = (dir == direction)
+        }
+        ptzController.startMove(direction, inverted: ptzInvertControls, credentials: creds)
+    }
+
+    private func endPtzMove() {
+        for btn in ptzDirButtons.values {
+            btn.isPressed = false
+        }
+        let elapsed = ptzPressStartedAt.map { Date().timeIntervalSince($0) } ?? 1.0
+        ptzPressStartedAt = nil
+        let minStepDuration: TimeInterval = 0.22
+        let creds = activeCameraCredentials
+
+        if elapsed < minStepDuration {
+            ptzDelayedStopWork?.cancel()
+            let remaining = minStepDuration - elapsed
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.ptzDelayedStopWork = nil
+                self.ptzMotionSuppressUntil = Date().addingTimeInterval(2.0)
+                self.ptzController.stopMove(credentials: creds)
+            }
+            ptzDelayedStopWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
+        } else {
+            ptzMotionSuppressUntil = Date().addingTimeInterval(2.0)
+            ptzController.stopMove(credentials: creds)
+        }
+    }
+
+    private func stopPtzImmediately() {
+        ptzDelayedStopWork?.cancel()
+        ptzDelayedStopWork = nil
+        ptzPressStartedAt = nil
+        activeArrowKeyCode = nil
+        for btn in ptzDirButtons.values {
+            btn.isPressed = false
+        }
+        if ptzMotionSuppressUntil == .distantFuture {
+            ptzMotionSuppressUntil = Date().addingTimeInterval(2.0)
+        }
+        ptzController.stopMove(credentials: activeCameraCredentials)
+    }
+
+    private func handlePtzStatusChange(_ status: PTZStatus) {
+        ptzStatus = status
+        let attr = NSMutableAttributedString()
+        let font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        let dotFont = NSFont.systemFont(ofSize: 8.5, weight: .bold)
+
+        switch status {
+        case .ready:
+            attr.append(NSAttributedString(string: "● ", attributes: [.foregroundColor: NSColor.systemGreen, .font: dotFont, .baselineOffset: 0.6]))
+            attr.append(NSAttributedString(string: status.summaryText, attributes: [.foregroundColor: NSColor.secondaryLabelColor, .font: font]))
+            ptzBtn?.contentTintColor = nil
+        case .moving:
+            attr.append(NSAttributedString(string: "● ", attributes: [.foregroundColor: NSColor.controlAccentColor, .font: dotFont, .baselineOffset: 0.6]))
+            attr.append(NSAttributedString(string: status.summaryText, attributes: [.foregroundColor: NSColor.labelColor, .font: NSFont.systemFont(ofSize: 11, weight: .medium)]))
+            ptzBtn?.contentTintColor = .controlAccentColor
+        case .connecting:
+            attr.append(NSAttributedString(string: "● ", attributes: [.foregroundColor: NSColor.systemOrange, .font: dotFont, .baselineOffset: 0.6]))
+            attr.append(NSAttributedString(string: status.summaryText, attributes: [.foregroundColor: NSColor.secondaryLabelColor, .font: font]))
+            ptzBtn?.contentTintColor = nil
+        case .error:
+            attr.append(NSAttributedString(string: "● ", attributes: [.foregroundColor: NSColor.systemRed, .font: dotFont, .baselineOffset: 0.6]))
+            attr.append(NSAttributedString(string: status.summaryText, attributes: [.foregroundColor: NSColor.systemRed, .font: font]))
+            ptzBtn?.contentTintColor = nil
+        case .idle:
+            attr.append(NSAttributedString(string: status.summaryText, attributes: [.foregroundColor: NSColor.secondaryLabelColor, .font: font]))
+            ptzBtn?.contentTintColor = nil
+        }
+        ptzStatusLabel?.attributedStringValue = attr
+    }
+
+    private func directionForArrowKeyCode(_ keyCode: UInt16) -> PTZDirection? {
+        switch keyCode {
+        case 126: return .up
+        case 125: return .down
+        case 123: return .left
+        case 124: return .right
+        default: return nil
+        }
+    }
+
+    private func installArrowKeyMonitor() {
+        keyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+            guard let self else { return event }
+            guard let dir = self.directionForArrowKeyCode(event.keyCode) else { return event }
+
+            // Only intercept arrows when no modifiers are pressed and our main window/popover is active
+            let forbiddenMods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            guard forbiddenMods.isEmpty else { return event }
+            guard !self.manager.state.cameras.isEmpty else { return event }
+            guard self.window.attachedSheet == nil else { return event }
+            guard self.window.isKeyWindow || self.ptzPopover.isShown else { return event }
+            if self.window.firstResponder is NSTextView { return event }
+
+            if event.type == .keyDown {
+                if event.isARepeat { return nil }
+                if self.activeArrowKeyCode != event.keyCode {
+                    self.activeArrowKeyCode = event.keyCode
+                    self.beginPtzMove(dir)
+                }
+                return nil
+            } else if event.type == .keyUp {
+                if self.activeArrowKeyCode == event.keyCode {
+                    self.activeArrowKeyCode = nil
+                    self.endPtzMove()
+                    return nil
+                }
+            }
+            return event
         }
     }
 
@@ -1702,6 +2169,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         guard motionAlertEnabled else { return }
 
         let now = Date()
+        if now < ptzMotionSuppressUntil {
+            motionHotFrames = 0
+            return
+        }
         if level >= motionThreshold {
             motionHotFrames += 1
             // Require 2 consecutive samples above threshold (~0.5s visible, ~1-2s when hidden)

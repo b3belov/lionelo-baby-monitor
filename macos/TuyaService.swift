@@ -42,6 +42,13 @@ struct LanTuyaDevice: Sendable {
     let version: String
 }
 
+struct TuyaStreamCredentials: Sendable {
+    let regionHost: String
+    let deviceId: String
+    let email: String
+    let password: String
+}
+
 private struct TuyaDiscoverSource: Decodable {
     let name: String
     let url: String
@@ -273,6 +280,56 @@ final class Go2RtcManager {
         try await restart()
     }
 
+    func credentials(for deviceId: String) -> TuyaStreamCredentials? {
+        guard let yaml = try? String(contentsOf: configURL, encoding: .utf8) else { return nil }
+        for (_, rawURL) in parseSavedStreams(from: yaml) {
+            guard let comps = URLComponents(string: rawURL),
+                  comps.scheme == "tuya",
+                  let host = comps.host, !host.isEmpty else {
+                continue
+            }
+            let items = comps.queryItems ?? []
+            let id = items.first(where: { $0.name == "device_id" })?.value ?? ""
+            guard id == deviceId else { continue }
+            let email = items.first(where: { $0.name == "email" })?.value ?? ""
+            let password = items.first(where: { $0.name == "password" })?.value ?? ""
+            guard !email.isEmpty, !password.isEmpty else { continue }
+            return TuyaStreamCredentials(regionHost: host, deviceId: id, email: email, password: password)
+        }
+        return nil
+    }
+
+    private func parseSavedStreams(from existing: String) -> [(String, String)] {
+        var savedStreams: [(String, String)] = []
+        var inStreams = false
+        for rawLine in existing.components(separatedBy: .newlines) {
+            if rawLine.trimmingCharacters(in: .whitespaces) == "streams:" {
+                inStreams = true
+                continue
+            }
+            if inStreams {
+                if !rawLine.hasPrefix("  ") && !rawLine.trimmingCharacters(in: .whitespaces).isEmpty {
+                    inStreams = false
+                    continue
+                }
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                if let colon = trimmed.firstIndex(of: ":") {
+                    let key = String(trimmed[..<colon]).trimmingCharacters(in: .whitespaces)
+                    var val = String(trimmed[trimmed.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                    if val.hasPrefix("\""), val.hasSuffix("\""),
+                       let data = val.data(using: .utf8),
+                       let decoded = try? JSONDecoder().decode(String.self, from: data) {
+                        val = decoded
+                    }
+                    if !key.isEmpty && !val.isEmpty {
+                        savedStreams.append((key, val))
+                    }
+                }
+            }
+        }
+        return savedStreams
+    }
+
     // MARK: - Internal Helpers
 
     private enum TuyaQueryOutcome {
@@ -416,34 +473,7 @@ final class Go2RtcManager {
             return
         }
         let existing = try String(contentsOf: configURL, encoding: .utf8)
-        // Extract existing streams block lines verbatim so saved credentials are preserved cleanly
-        var savedStreams: [(String, String)] = []
-        var inStreams = false
-        for rawLine in existing.components(separatedBy: .newlines) {
-            if rawLine.trimmingCharacters(in: .whitespaces) == "streams:" {
-                inStreams = true
-                continue
-            }
-            if inStreams {
-                if !rawLine.hasPrefix("  ") && !rawLine.trimmingCharacters(in: .whitespaces).isEmpty {
-                    inStreams = false
-                    continue
-                }
-                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-                if let colon = trimmed.firstIndex(of: ":") {
-                    let key = String(trimmed[..<colon]).trimmingCharacters(in: .whitespaces)
-                    var val = String(trimmed[trimmed.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-                    if val.hasPrefix("\""), val.hasSuffix("\""),
-                       let data = val.data(using: .utf8),
-                       let decoded = try? JSONDecoder().decode(String.self, from: data) {
-                        val = decoded
-                    }
-                    if !key.isEmpty && !val.isEmpty {
-                        savedStreams.append((key, val))
-                    }
-                }
-            }
-        }
+        let savedStreams = parseSavedStreams(from: existing)
         try writeConfig(streams: savedStreams)
     }
 

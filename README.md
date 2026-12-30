@@ -50,6 +50,7 @@ To verify a download, place `SHA256SUMS.txt` beside the DMG or ZIP and run `shas
 
 | Shortcut | Action |
 | --- | --- |
+| `↑` `↓` `←` `→` | Pan and tilt camera locally over Wi-Fi (hold to move, release to stop) |
 | `⌘T` | Float on Top across all Spaces |
 | `⌘⇧M` | Toggle `16:9` Mini Mode |
 | `⌘⇧A` | Mute or unmute audio |
@@ -63,6 +64,7 @@ To verify a download, place `SHA256SUMS.txt` beside the DMG or ZIP and run `shas
 - The app bundles [`go2rtc`](https://github.com/AlexxIT/go2rtc) (`127.0.0.1:1984`) and starts it directly from Swift. Video and audio stream over dedicated local WebRTC (`H.264` + `PCMU/8000` over loopback `127.0.0.1:8555`), with an automatic AAC MSE fallback if WebRTC times out.
 - Credentials and stream URLs are saved locally only in `~/Library/Application Support/BabylineMonitor/go2rtc.yaml` (`chmod 600`). Region selection auto-detects across Tuya data centers, and passive UDP `6667` LAN discovery identifies the local camera if Tuya's category list omits it.
 - Live audio levels (from WebRTC `inbound-rtp` stats and Web Audio) and lightweight local `64 × 36` grayscale frame-difference motion detection run directly on your Mac — working in both daylight and infrared night vision while ignoring sudden full-frame exposure/IR-cut flashes.
+- Click **Move** in the bottom bar (or hold the Arrow keys while the window is focused) to pan and tilt the camera directly over local Wi-Fi (Tuya v3.4 TCP `6668`, using the `localKey` from your Tuya Smart sign-in). Movement alerts pause automatically while panning, and an **Invert Controls** switch flips directions for inverted mounts.
 - Click **Alerts** in the bottom bar (or toggle directly in the Menu Bar) to configure **Sound Alert**, **Movement Alert**, sensitivity thresholds with live meters, and optional **Alert Chime**. Triggered alerts highlight the window, play a chime, bounce the Dock icon, and post a native macOS notification.
 - Local RTSP streams (`rtsp://127.0.0.1:8554/<camera>_hd` and `_sd`) are exposed on loopback for one-click copying into VLC, IINA, or OBS.
 
@@ -80,10 +82,10 @@ A zero-dependency Node.js browser viewer (`http://127.0.0.1:3840`) is also inclu
 
 ## Releases
 
-GitHub Actions builds and publishes the macOS app on `v*` tags and manual workflow runs via [Release macOS App](https://github.com/b3belov/lionelo-baby-monitor/actions/workflows/release.yml). To publish a release, commit your changes and push a version tag such as `v1.2.0`:
+GitHub Actions builds and publishes the macOS app on `v*` tags and manual workflow runs via [Release macOS App](https://github.com/b3belov/lionelo-baby-monitor/actions/workflows/release.yml). To publish a release, commit your changes and push a version tag such as `v1.3.0`:
 
 ```sh
-git tag v1.2.0 && git push origin v1.2.0
+git tag v1.3.0 && git push origin v1.3.0
 ```
 
 If a release already exists for that tag, re-running **Release macOS App** manually with the tag name rebuilds from source and replaces the attached DMG, ZIP, and `SHA256SUMS.txt`.
