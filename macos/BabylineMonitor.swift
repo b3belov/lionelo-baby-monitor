@@ -1344,23 +1344,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func updateMenuBarUI() {
         if let button = statusItem?.button {
-            let symbol: String
-            if anyAlertActive {
-                symbol = "bell.badge.fill"
-            } else if muted && !manager.state.cameras.isEmpty {
-                symbol = "video.slash.fill"
-            } else {
-                symbol = "video.fill"
-            }
+            let symbol = (muted && !manager.state.cameras.isEmpty) ? "video.slash.fill" : "video.fill"
             if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "Babyline Monitor") {
                 let styled = img.withSymbolConfiguration(.init(pointSize: 14, weight: .medium)) ?? img
-                if anyAlertActive {
-                    styled.isTemplate = false
-                    button.contentTintColor = .systemOrange
-                } else {
-                    styled.isTemplate = true
-                    button.contentTintColor = nil
-                }
+                styled.isTemplate = true
+                button.contentTintColor = nil
                 button.image = styled
             }
             button.toolTip = "\(activeCamera?.name ?? "Babyline 8.4") — \(statusText)"

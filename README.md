@@ -63,7 +63,7 @@ To verify a download, place `SHA256SUMS.txt` beside the DMG or ZIP and run `shas
 - The app bundles [`go2rtc`](https://github.com/AlexxIT/go2rtc) (`127.0.0.1:1984`) and starts it directly from Swift. Video and audio stream over dedicated local WebRTC (`H.264` + `PCMU/8000` over loopback `127.0.0.1:8555`), with an automatic AAC MSE fallback if WebRTC times out.
 - Credentials and stream URLs are saved locally only in `~/Library/Application Support/BabylineMonitor/go2rtc.yaml` (`chmod 600`). Region selection auto-detects across Tuya data centers, and passive UDP `6667` LAN discovery identifies the local camera if Tuya's category list omits it.
 - Live audio levels (from WebRTC `inbound-rtp` stats and Web Audio) and lightweight local `64 × 36` grayscale frame-difference motion detection run directly on your Mac — working in both daylight and infrared night vision while ignoring sudden full-frame exposure/IR-cut flashes.
-- Click **Alerts** in the bottom bar (or toggle directly in the Menu Bar) to configure **Sound Alert**, **Movement Alert**, sensitivity thresholds with live meters, and optional **Alert Chime**. Triggered alerts highlight the window, turn the Menu Bar icon into an orange bell, play a chime, bounce the Dock icon, and post a native macOS notification.
+- Click **Alerts** in the bottom bar (or toggle directly in the Menu Bar) to configure **Sound Alert**, **Movement Alert**, sensitivity thresholds with live meters, and optional **Alert Chime**. Triggered alerts highlight the window, play a chime, bounce the Dock icon, and post a native macOS notification.
 - Local RTSP streams (`rtsp://127.0.0.1:8554/<camera>_hd` and `_sd`) are exposed on loopback for one-click copying into VLC, IINA, or OBS.
 
 ## Build from source
