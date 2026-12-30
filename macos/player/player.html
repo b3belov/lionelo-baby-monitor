@@ -399,6 +399,9 @@
       p.video.addEventListener('playing', () => {
         if (!motionTimer) startMotionDetector();
         if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+        if (p.pcState === WebSocket.OPEN || p.video.readyState >= 2) {
+          post({ type: 'status', kind: 'live', text: 'Live · WebRTC' });
+        }
         post({ type: 'audioState', muted: p.video.muted || p.video.volume === 0, volume: Math.round(p.video.volume * 100) });
       });
 

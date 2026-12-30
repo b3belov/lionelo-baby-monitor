@@ -1648,18 +1648,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     private func updateMenuBarUI() {
+        let configured = !manager.state.cameras.isEmpty
         if let button = statusItem?.button {
-            let symbol = (muted && !manager.state.cameras.isEmpty) ? "video.slash.fill" : "video.fill"
+            let disconnected = !configured || statusKind == "error"
+            let symbol = disconnected ? "video.slash.fill" : "video.fill"
             if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "Babyline Monitor") {
                 let styled = img.withSymbolConfiguration(.init(pointSize: 14, weight: .medium)) ?? img
                 styled.isTemplate = true
                 button.contentTintColor = nil
                 button.image = styled
             }
-            button.toolTip = "\(activeCamera?.name ?? "Babyline 8.4") — \(statusText)"
+            let muteSuffix = (muted && configured) ? " (Muted)" : ""
+            button.toolTip = "\(activeCamera?.name ?? "Babyline 8.4") — \(statusText)\(muteSuffix)"
         }
 
-        let configured = !manager.state.cameras.isEmpty
         statusHeaderItem?.title = "\(activeCamera?.name ?? "Babyline 8.4") — \(statusText)"
         toggleWindowItem?.title = window?.isVisible == true ? "Hide Monitor" : "Show Monitor"
         floatOnTopItem?.state = alwaysOnTop ? .on : .off
