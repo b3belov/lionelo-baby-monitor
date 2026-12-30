@@ -202,6 +202,173 @@ private final class ThresholdMeterSlider: NSControl {
     }
 }
 
+/// Combined speaker volume slider + live nursery audio activity meter on a single macOS track.
+private final class VolumeMeterSlider: NSControl {
+    var volume: Double = 85 {
+        didSet {
+            volume = min(100, max(0, volume))
+            needsDisplay = true
+        }
+    }
+    var liveLevel: Double = 0 {
+        didSet {
+            let clamped = min(100, max(0, liveLevel))
+            if clamped != oldValue {
+                liveLevel = clamped
+                needsDisplay = true
+            }
+        }
+    }
+    var alertThreshold: Double = 45 {
+        didSet { needsDisplay = true }
+    }
+    var isAlertEnabled: Bool = false {
+        didSet { needsDisplay = true }
+    }
+    var isMuted: Bool = false {
+        didSet { needsDisplay = true }
+    }
+    var onVolumeChanged: ((Double) -> Void)?
+
+    private var isDragging = false
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: 128, height: 22)
+    }
+
+    override var isFlipped: Bool { true }
+
+    private var trackRect: NSRect {
+        let knobRadius: CGFloat = 7.5
+        let h: CGFloat = 7
+        return NSRect(
+            x: knobRadius,
+            y: (bounds.height - h) / 2,
+            width: max(1, bounds.width - knobRadius * 2),
+            height: h
+        )
+    }
+
+    private func xForPercent(_ pct: Double) -> CGFloat {
+        let tr = trackRect
+        let clamped = min(100, max(0, pct)) / 100.0
+        return tr.minX + tr.width * CGFloat(clamped)
+    }
+
+    private func percentForX(_ x: CGFloat) -> Double {
+        let tr = trackRect
+        let ratio = (x - tr.minX) / max(1, tr.width)
+        return min(100, max(0, Double(ratio) * 100.0))
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let tr = trackRect
+        let radius = tr.height / 2
+
+        // 1. Track well background
+        let wellPath = NSBezierPath(roundedRect: tr, xRadius: radius, yRadius: radius)
+        NSColor.quaternaryLabelColor.setFill()
+        wellPath.fill()
+
+        // 2. Volume range fill (left -> volume knob)
+        let volPct = isMuted ? 0 : volume
+        let volX = xForPercent(volPct)
+        if volPct > 0.5 {
+            NSGraphicsContext.saveGraphicsState()
+            wellPath.addClip()
+            let volRect = NSRect(x: tr.minX, y: tr.minY, width: max(radius * 2, volX - tr.minX), height: tr.height)
+            NSColor.controlAccentColor.withAlphaComponent(isEnabled ? 0.34 : 0.16).setFill()
+            NSBezierPath(roundedRect: volRect, xRadius: radius, yRadius: radius).fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+
+        // 3. Live nursery audio activity bar inside the same track
+        if liveLevel > 0.5 {
+            NSGraphicsContext.saveGraphicsState()
+            wellPath.addClip()
+            let levelW = max(radius * 2, xForPercent(liveLevel) - tr.minX)
+            let levelRect = NSRect(x: tr.minX, y: tr.minY, width: levelW, height: tr.height)
+            let isHot = isAlertEnabled && liveLevel >= alertThreshold
+            let barColor = isHot ? NSColor.systemOrange : NSColor.systemGreen
+            barColor.withAlphaComponent(isMuted ? 0.55 : 0.90).setFill()
+            NSBezierPath(roundedRect: levelRect, xRadius: radius, yRadius: radius).fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+
+        // 4. Native macOS circular volume thumb knob
+        let knobSize: CGFloat = 15
+        let knobRect = NSRect(
+            x: volX - knobSize / 2,
+            y: tr.midY - knobSize / 2,
+            width: knobSize,
+            height: knobSize
+        )
+        let knobPath = NSBezierPath(ovalIn: knobRect)
+
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowOffset = NSSize(width: 0, height: -1)
+        shadow.shadowBlurRadius = 2.5
+        shadow.shadowColor = NSColor.black.withAlphaComponent(isEnabled ? 0.35 : 0.16)
+        shadow.set()
+
+        let fillColor: NSColor
+        if !isEnabled {
+            fillColor = NSColor.white.withAlphaComponent(0.5)
+        } else if isDragging {
+            fillColor = NSColor(calibratedWhite: 0.93, alpha: 1)
+        } else {
+            fillColor = NSColor.white
+        }
+        fillColor.setFill()
+        knobPath.fill()
+        NSGraphicsContext.restoreGraphicsState()
+
+        NSColor.black.withAlphaComponent(isEnabled ? 0.22 : 0.12).setStroke()
+        knobPath.lineWidth = 0.75
+        knobPath.stroke()
+
+        if isEnabled {
+            let dotSize: CGFloat = 4
+            let dotRect = NSRect(
+                x: knobRect.midX - dotSize / 2,
+                y: knobRect.midY - dotSize / 2,
+                width: dotSize,
+                height: dotSize
+            )
+            let dotColor = isMuted ? NSColor.systemRed : NSColor.controlAccentColor
+            dotColor.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        isDragging = true
+        updateFromEvent(event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isEnabled, isDragging else { return }
+        updateFromEvent(event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isDragging else { return }
+        isDragging = false
+        needsDisplay = true
+    }
+
+    private func updateFromEvent(_ event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let next = percentForX(pt.x).rounded()
+        volume = next
+        if next > 0 { isMuted = false }
+        onVolumeChanged?(next)
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UNUserNotificationCenterDelegate {
     private let manager = Go2RtcManager()
@@ -236,8 +403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     // Native Bottom Bar & Alerts Popover controls
     private var muteBtn: NSButton!
-    private var volumeSlider: NSSlider!
-    private var levelIndicator: NSLevelIndicator!
+    private var volumeMeterSlider: VolumeMeterSlider!
     private var alertsBtn: NSButton!
     private var alertsPopover: NSPopover!
     private var soundAlertSwitch: NSSwitch!
@@ -560,24 +726,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         muteBtn.target = self
         muteBtn.action = #selector(toggleMute)
 
-        volumeSlider = NSSlider(value: 85, minValue: 0, maxValue: 100, target: self, action: #selector(volumeChanged))
-        volumeSlider.controlSize = .small
-        volumeSlider.isContinuous = true
-        volumeSlider.toolTip = "Volume"
-        volumeSlider.translatesAutoresizingMaskIntoConstraints = false
-        volumeSlider.widthAnchor.constraint(equalToConstant: 78).isActive = true
-
-        levelIndicator = NSLevelIndicator()
-        levelIndicator.levelIndicatorStyle = .continuousCapacity
-        levelIndicator.minValue = 0
-        levelIndicator.maxValue = 100
-        levelIndicator.warningValue = soundThreshold
-        levelIndicator.criticalValue = 88
-        levelIndicator.doubleValue = 0
-        levelIndicator.toolTip = "Live nursery audio level"
-        levelIndicator.translatesAutoresizingMaskIntoConstraints = false
-        levelIndicator.widthAnchor.constraint(equalToConstant: 72).isActive = true
-        levelIndicator.heightAnchor.constraint(equalToConstant: 12).isActive = true
+        volumeMeterSlider = VolumeMeterSlider()
+        volumeMeterSlider.volume = 85
+        volumeMeterSlider.alertThreshold = soundThreshold
+        volumeMeterSlider.isAlertEnabled = soundAlertEnabled
+        volumeMeterSlider.isMuted = muted
+        volumeMeterSlider.toolTip = "Volume & live nursery audio level"
+        volumeMeterSlider.translatesAutoresizingMaskIntoConstraints = false
+        volumeMeterSlider.widthAnchor.constraint(equalToConstant: 136).isActive = true
+        volumeMeterSlider.onVolumeChanged = { [weak self] value in
+            self?.applyVolumeChange(Int(value))
+        }
 
         let div1 = makeVerticalSeparator()
 
@@ -611,7 +770,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         flexSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         let row = NSStackView(views: [
-            muteBtn, volumeSlider, levelIndicator,
+            muteBtn, volumeMeterSlider,
             div1,
             alertsBtn,
             flexSpacer,
@@ -669,7 +828,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         soundMeterSlider.onThresholdChanged = { [weak self] value in
             guard let self else { return }
             self.soundThreshold = value
-            self.levelIndicator.warningValue = value
+            self.volumeMeterSlider.alertThreshold = value
             self.soundThresholdValueLabel.stringValue = "\(Int(value))%"
             self.saveAlertPreferences()
         }
@@ -1090,7 +1249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         qualityControl.isEnabled = configured
         miniBtn.isEnabled = configured
         muteBtn.isEnabled = configured
-        volumeSlider.isEnabled = configured
+        volumeMeterSlider.isEnabled = configured
         snapshotBtn.isEnabled = configured
         fullscreenBtn.isEnabled = configured
         reconnectBtn.isEnabled = configured
@@ -1158,6 +1317,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
         miniMuteBtn.image = NSImage(systemSymbolName: muteSymbol, accessibilityDescription: muted ? "Unmute" : "Mute")
         miniMuteBtn.contentTintColor = muted ? .systemRed : nil
+
+        volumeMeterSlider.isMuted = muted
+        volumeMeterSlider.isAlertEnabled = soundAlertEnabled
+        volumeMeterSlider.alertThreshold = soundThreshold
 
         if anyAlertActive {
             alertsBtn.image = NSImage(systemSymbolName: "bell.badge.fill", accessibilityDescription: "Alert active")
@@ -1383,8 +1546,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         updateMenuBarUI()
     }
 
-    @objc private func volumeChanged() {
-        let val = Int(volumeSlider.doubleValue.rounded())
+    private func applyVolumeChange(_ val: Int) {
         muted = (val == 0)
         webView.evaluateJavaScript("window.playerApi?.setVolume(\(val))", completionHandler: nil)
         updateControlsAppearance()
@@ -1520,7 +1682,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     // MARK: - Sound & Movement Alert Evaluation
 
     private func handleAudioLevel(_ level: Double) {
-        levelIndicator.doubleValue = level
+        volumeMeterSlider?.liveLevel = level
         soundMeterSlider?.liveLevel = level
         guard soundAlertEnabled else { return }
 
@@ -1611,7 +1773,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         switch type {
         case "playerReady":
             playerLoaded = true
-            let vol = Int(volumeSlider.doubleValue.rounded())
+            let vol = Int(volumeMeterSlider.volume.rounded())
             webView.evaluateJavaScript("window.playerApi?.setVolume(\(vol))", completionHandler: nil)
 
         case "status":
@@ -1621,7 +1783,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
         case "audioState":
             if let m = body["muted"] as? Bool { muted = m }
-            if let v = body["volume"] as? Int { volumeSlider.doubleValue = Double(v) }
+            if let v = body["volume"] as? Int { volumeMeterSlider.volume = Double(v) }
             updateControlsAppearance()
             updateMenuBarUI()
 
