@@ -46,6 +46,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var window: NSWindow!
     private var rootView: NSView!
     private var toolbar: NSToolbar!
+    private var titleAccessory: NSTitlebarAccessoryViewController!
+    private var titleField: NSTextField!
+    private var subtitleField: NSTextField!
     private var stageContainer: HoverTrackingView!
     private var webView: WKWebView!
     private var bottomBar: NSVisualEffectView!
@@ -192,14 +195,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             defer: false
         )
         window.title = "Babyline 8.4"
-        window.subtitle = "Starting…"
-        window.titleVisibility = .visible
+        window.titleVisibility = .hidden
         window.toolbarStyle = .unified
         window.minSize = normalMinSize
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.delegate = self
         window.center()
+
+        buildTitlebarAccessory()
+        window.addTitlebarAccessoryViewController(titleAccessory)
 
         if let saved = UserDefaults.standard.string(forKey: "BabylineNormalFrame") {
             let rect = NSRectFromString(saved)
@@ -290,6 +295,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func buildTitlebarAccessory() {
+        titleAccessory = NSTitlebarAccessoryViewController()
+        titleAccessory.layoutAttribute = .leading
+
+        titleField = NSTextField(labelWithString: "Babyline 8.4")
+        titleField.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleField.textColor = .labelColor
+        titleField.lineBreakMode = .byTruncatingTail
+
+        subtitleField = NSTextField(labelWithString: "Starting…")
+        subtitleField.font = .systemFont(ofSize: 11, weight: .regular)
+        subtitleField.textColor = .secondaryLabelColor
+        subtitleField.lineBreakMode = .byTruncatingTail
+
+        let stack = NSStackView(views: [titleField, subtitleField])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 0
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 36))
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 6),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -8),
+            stack.centerYAnchor.constraint(equalTo: container.centerYAnchor)
+        ])
+        titleAccessory.view = container
     }
 
     private func buildToolbarControls() {
@@ -729,6 +764,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
         let name = activeCamera?.name ?? "Babyline 8.4"
         window.title = name
+        titleField.stringValue = name
 
         emptyOverlay.isHidden = configured
         qualityControl.isEnabled = configured
@@ -756,14 +792,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private func setStatus(kind: String, text: String) {
         statusKind = kind
         statusText = kind == "live" ? "\(text) · \(quality.uppercased())" : text
-        let indicator: String
+
+        let sub = NSMutableAttributedString()
+        let baseFont = NSFont.systemFont(ofSize: 11, weight: .regular)
+        let boldFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
+
         switch kind {
-        case "live": indicator = "● "
-        case "connecting": indicator = "◐ "
-        case "error": indicator = "▲ "
-        default: indicator = ""
+        case "live":
+            let dotAttr: [NSAttributedString.Key: Any] = [
+                .foregroundColor: NSColor.systemGreen,
+                .font: NSFont.systemFont(ofSize: 9, weight: .bold),
+                .baselineOffset: 0.7
+            ]
+            sub.append(NSAttributedString(string: "● ", attributes: dotAttr))
+            let suffix = statusText.hasPrefix("Live") ? String(statusText.dropFirst("Live".count)) : " · \(statusText)"
+            sub.append(NSAttributedString(string: "Live", attributes: [.foregroundColor: NSColor.systemGreen, .font: boldFont]))
+            sub.append(NSAttributedString(string: suffix, attributes: [.foregroundColor: NSColor.secondaryLabelColor, .font: baseFont]))
+        case "connecting":
+            sub.append(NSAttributedString(string: "● ", attributes: [.foregroundColor: NSColor.systemOrange, .font: NSFont.systemFont(ofSize: 9), .baselineOffset: 0.7]))
+            sub.append(NSAttributedString(string: statusText, attributes: [.foregroundColor: NSColor.secondaryLabelColor, .font: baseFont]))
+        case "error":
+            sub.append(NSAttributedString(string: "● ", attributes: [.foregroundColor: NSColor.systemRed, .font: NSFont.systemFont(ofSize: 9), .baselineOffset: 0.7]))
+            sub.append(NSAttributedString(string: statusText, attributes: [.foregroundColor: NSColor.systemRed, .font: baseFont]))
+        default:
+            sub.append(NSAttributedString(string: statusText, attributes: [.foregroundColor: NSColor.secondaryLabelColor, .font: baseFont]))
         }
-        window.subtitle = "\(indicator)\(statusText)"
+
+        subtitleField.attributedStringValue = sub
         updateMenuBarUI()
     }
 
@@ -918,6 +973,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             NSLayoutConstraint.activate(miniLayoutConstraints)
 
             window.toolbar?.isVisible = false
+            titleAccessory.view.isHidden = true
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.styleMask.insert(.fullSizeContentView)
@@ -940,7 +996,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             window.minSize = normalMinSize
             window.styleMask.remove(.fullSizeContentView)
             window.titlebarAppearsTransparent = false
-            window.titleVisibility = .visible
+            window.titleVisibility = .hidden
+            titleAccessory.view.isHidden = false
             window.toolbar?.isVisible = true
 
             NSLayoutConstraint.deactivate(miniLayoutConstraints)
