@@ -4,10 +4,13 @@ Local streaming viewer for the **Lionelo Babyline 8.4** paired with **Tuya Smart
 
 ## Native macOS App (No Node.js / No `:3840` Web Server)
 
-Build `dist/Babyline Monitor.app`:
+Download the latest `.dmg` or `.zip` from [GitHub Releases](https://github.com/b3belov/lionelo-baby-monitor/releases), drag **Babyline Monitor.app** into **Applications**, and open it *(on first launch of an ad-hoc signed build, right-click → **Open** or allow in System Settings → Privacy & Security)*.
+
+Or build from source:
 
 ```sh
 npm run build:mac
+npm run package:mac
 ```
 
 - Pure Swift / AppKit native UI (`NSToolbar`, `NSButton`, `NSSegmentedControl`, `NSSlider`, `NSLevelIndicator`, `NSSwitch`, native modal sheet) + bundled `go2rtc` (`127.0.0.1:1984`). Zero Node.js dependency at runtime.
