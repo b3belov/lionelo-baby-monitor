@@ -1,82 +1,88 @@
-# Babyline Monitor
+<p align="center">
+  <img src="assets/BabylineMonitor.png" alt="" width="112">
+</p>
 
-Native macOS app (plus cross-platform Windows/browser viewer) for streaming a **Lionelo Babyline 8.4** (and compatible Tuya Wi-Fi cameras) directly to your desktop over low-latency WebRTC, powered by [`go2rtc`](https://github.com/AlexxIT/go2rtc).
+<h1 align="center">Babyline Monitor</h1>
 
-## Features
+<p align="center">
+  Stream your Lionelo Babyline 8.4 baby monitor natively on macOS.
+</p>
 
-- **Native macOS App (Swift / AppKit):** Unified macOS toolbar, native controls (`NSButton`, `NSSegmentedControl`, `NSSlider`, `NSLevelIndicator`, `NSSwitch`), native sign-in sheet, and zero Node.js runtime dependency.
-- **Menu Bar + Background Audio:** Closing the window (`×` or `⌘W`) tucks the app into the macOS Menu Bar while keeping nursery audio and sound alerts active.
-- **Float on Top & 16:9 Mini Mode:** Pin above all apps/fullscreen Spaces (`⌘T`) or collapse to a compact `320 × 180` floating corner viewer (`⌘⇧M`, resizable down to `240 × 135`) with a hover Mute/Expand HUD.
-- **Nursery Sound Meter & Alerts:** Live audio level indicator with configurable threshold and native macOS sound notifications (plus an orange Menu Bar bell indicator).
-- **Stream Controls:** Instant **HD / SD** switch, **Mute / Volume**, **Snapshot** (PNG saved to `~/Desktop`), native **Fullscreen**, **Reconnect**, and one-click local **RTSP URL** copy for VLC, IINA, or OBS.
+<p align="center">
+  <a href="https://github.com/b3belov/lionelo-baby-monitor/releases/latest">Download for Apple silicon</a>
+  ·
+  <a href="https://github.com/b3belov/lionelo-baby-monitor/actions/workflows/release.yml">Builds</a>
+</p>
 
-## Camera Prerequisite (One-Time Setup)
+Babyline Monitor is a standalone macOS app for viewing a Lionelo Babyline 8.4 (and compatible Tuya Wi-Fi cameras) in a native AppKit window and menu bar item. Starting with 1.1.0, it runs without Node.js or a separate web server.
 
-The Lionelo Babyline 8.4 runs on the Tuya platform, but `go2rtc`'s direct WebRTC integration requires pairing the camera in the official **Tuya Smart** app (not *Lionelo Smart* or *Smart Life*). Your 5" handheld parent monitor continues working independently over its 2.4 GHz link.
+| Mode | Window | Audio & alerts | Where to find it |
+| --- | --- | --- | --- |
+| Normal | Unified toolbar + bottom controls (`680 × 420` min) | Live + optional Sound Alert | Dock & Menu Bar |
+| Mini (`⌘⇧M`) | Borderless `16:9` corner overlay (`320 × 180`, floats on top) | Live + hover Mute / Expand | All Spaces & fullscreen apps |
+| Hidden (`⌘W`) | Closed to background | Live + macOS notifications | Menu Bar camera icon |
 
-1. Install **Tuya Smart** (iOS / Android) and register with **email + password** (avoid Apple/Google SSO).
+Your dedicated 5" handheld parent monitor remains independent over its 2.4 GHz link while Babyline Monitor streams over Wi-Fi.
+
+## Camera setup
+
+`go2rtc` connects through Tuya's standard WebRTC API, which requires pairing the camera in the official **Tuya Smart** app rather than *Lionelo Smart* or *Smart Life*.
+
+1. Install **Tuya Smart** on your phone and create an account with **email and password** (avoid Apple or Google SSO).
 2. In **Lionelo Smart**, open the camera → settings → **Remove Device**.
-3. Hold the camera's **Reset** button for ~5 seconds until it beeps/flashes.
-4. In **Tuya Smart**, tap **`+`** → **Add Device** → **Camera & Lock** → **Smart Camera (Wi-Fi)** and pair on 2.4 GHz Wi-Fi.
+3. Hold the camera's **Reset** button for about 5 seconds until it beeps or flashes.
+4. In **Tuya Smart**, tap **`+`** → **Add Device** → **Camera & Lock** → **Smart Camera (Wi-Fi)** and pair on a 2.4 GHz Wi-Fi network.
 
-## Install on macOS (Apple Silicon)
+## Install
 
-1. Download the latest `.dmg` (or `.zip`) from [GitHub Releases](https://github.com/b3belov/lionelo-baby-monitor/releases).
-2. Open the `.dmg` and drag **Babyline Monitor.app** into **Applications**.
-3. Launch **Babyline Monitor**. *(Because releases are ad-hoc signed, right-click → **Open** on first launch, or allow it in **System Settings → Privacy & Security**.)*
-4. Click **Connect Tuya Smart…** and sign in with your Tuya Smart email and password (region is auto-detected; local Wi-Fi camera ID is discovered automatically as a fallback).
+Babyline Monitor requires an Apple silicon Mac with macOS 13 or later.
 
-### Keyboard Shortcuts
+1. Download the Apple silicon DMG or ZIP from the [latest release](https://github.com/b3belov/lionelo-baby-monitor/releases/latest).
+2. Open the DMG and drag **Babyline Monitor.app** to **Applications**.
+3. Open **Babyline Monitor**, click **Connect Tuya Smart…**, and sign in with your Tuya Smart email and password.
+4. To run at sign-in, add Babyline Monitor under **System Settings → General → Login Items & Extensions → Open at Login**.
+
+The downloadable build is ad-hoc signed and has no Apple notarization. macOS may block its first launch. Review [Apple's guidance on opening downloaded apps](https://support.apple.com/en-us/102445) or build from source below.
+
+To verify a download, place `SHA256SUMS.txt` beside the DMG or ZIP and run `shasum -a 256 -c SHA256SUMS.txt` in that directory.
+
+### Shortcuts
 
 | Shortcut | Action |
 | --- | --- |
-| `⌘T` | Toggle Float on Top |
-| `⌘⇧M` | Toggle 16:9 Mini Mode |
-| `⌘⇧A` | Mute / Unmute audio |
+| `⌘T` | Float on Top across all Spaces |
+| `⌘⇧M` | Toggle `16:9` Mini Mode |
+| `⌘⇧A` | Mute or unmute audio |
 | `⌘R` | Reconnect stream |
 | `⌘,` | Open Tuya Account sheet |
-| `⌘W` | Hide window to Menu Bar (keeps audio & alerts running) |
+| `⌘W` | Hide window to Menu Bar (keeps audio and alerts active) |
 | `⌘Q` | Quit app and stop bundled `go2rtc` |
 
-## Build & Release from Source (macOS)
+## How it works
 
-Requires Xcode Command Line Tools (`swiftc`, `iconutil`) and Node.js (only needed on first build to fetch `go2rtc` if `bin/go2rtc` is not present):
+- The app bundles [`go2rtc`](https://github.com/AlexxIT/go2rtc) (`127.0.0.1:1984`) and starts it directly from Swift. Video and audio stream over dedicated local WebRTC (`H.264` + `PCMU/8000` over loopback `127.0.0.1:8555`), with an automatic AAC MSE fallback if WebRTC times out.
+- Credentials and stream URLs are saved locally only in `~/Library/Application Support/BabylineMonitor/go2rtc.yaml` (`chmod 600`). Region selection auto-detects across Tuya data centers, and passive UDP `6667` LAN discovery identifies the local camera if Tuya's category list omits it.
+- Live audio levels drive the native `NSLevelIndicator` in the bottom bar. When **Alert** is enabled and nursery sound stays above your threshold, the app highlights the window, turns the Menu Bar icon into an orange bell, and posts a native macOS notification.
+- Local RTSP streams (`rtsp://127.0.0.1:8554/<camera>_hd` and `_sd`) are exposed on loopback for one-click copying into VLC, IINA, or OBS.
+
+## Build from source
+
+Install the Xcode Command Line Tools on macOS (and Node.js once if `bin/go2rtc` has not been downloaded yet). From the repository root, run
 
 ```sh
-# Build dist/Babyline Monitor.app
 npm run build:mac
-
-# Package dist/release/*.dmg, *.zip, and SHA256SUMS.txt
-npm run package:mac
 ```
 
-Pushing any `v*` tag (e.g. `git tag v1.2.0 && git push origin v1.2.0`) or manually triggering the **Release macOS App** workflow in GitHub Actions builds and publishes macOS release artifacts automatically.
+The build writes the locally signed app to `dist/Babyline Monitor.app`. Run `npm run package:mac` to produce a DMG, ZIP, and `SHA256SUMS.txt` in `dist/release/`.
 
-## Windows / Browser Mode
+A zero-dependency Node.js browser viewer (`http://127.0.0.1:3840`) is also included for Windows (`start.bat`) or browser use (`start.command` / `npm start`).
 
-A zero-dependency Node.js local viewer (`http://127.0.0.1:3840`) is included for Windows or browser use (requires Node.js 18+):
+## Releases
 
-- **Windows:** double-click `start.bat` or run `npm start` (auto-downloads `go2rtc.exe` on first run).
-- **macOS browser mode:** double-click `start.command` or run `npm start`.
+GitHub Actions builds and publishes the macOS app on `v*` tags and manual workflow runs via [Release macOS App](https://github.com/b3belov/lionelo-baby-monitor/actions/workflows/release.yml). To publish a release, commit your changes and push a version tag such as `v1.2.0`:
 
-## Privacy & Local Data
-
-- All signaling and video streaming stay between your machine, your camera, and Tuya's servers via bundled `go2rtc` bound to `127.0.0.1`.
-- **macOS app config:** `~/Library/Application Support/BabylineMonitor/go2rtc.yaml` (`chmod 600`) and `.local-cameras.json`.
-- **Browser/Windows mode config:** git-ignored `go2rtc.yaml` (`chmod 600`) and `.local-cameras.json` in the repo root.
-
-## Project Layout
-
-```text
-macos/
-  BabylineMonitor.swift        # Native AppKit window, toolbar, Menu Bar, Mini Mode, notifications
-  TuyaService.swift            # Bundled go2rtc lifecycle, config writer, Tuya discovery, UDP 6667 LAN scan
-  ConnectSheetController.swift # Native macOS Tuya sign-in modal sheet
-  generate-icon.swift          # Generates macOS Retina .iconset from vector CoreGraphics
-  build-app.sh                 # Builds and ad-hoc signs dist/Babyline Monitor.app
-  package-release.sh           # Packages .dmg, .zip, and SHA256SUMS.txt
-  player/                      # Minimal chrome-free WebRTC video canvas served by go2rtc
-server.mjs, public/, lib/      # Optional cross-platform Node.js browser viewer (Windows/macOS)
-scripts/install-go2rtc.mjs     # Cross-platform go2rtc binary downloader
-.github/workflows/release.yml  # Automated macOS GitHub Release workflow on v* tags
+```sh
+git tag v1.2.0 && git push origin v1.2.0
 ```
+
+If a release already exists for that tag, re-running **Release macOS App** manually with the tag name rebuilds from source and replaces the attached DMG, ZIP, and `SHA256SUMS.txt`.
