@@ -53,11 +53,9 @@
         super();
         this.background = true;
         this.visibilityCheck = false;
-        // Run WebRTC dedicated (avoids MSE FLAC SourceBuffer failure in WebKit closing the shared signaling WS)
         this.mode = 'webrtc';
         this.media = 'video,audio';
         this.RECONNECT_TIMEOUT = 4000;
-        // Remove 'flac' so any fallback MSE uses native WebKit AAC (mp4a.40.2)
         this.CODECS = [
           'avc1.640029',
           'avc1.64002A',
@@ -67,7 +65,6 @@
           'mp4a.40.5',
           'opus'
         ];
-        // Direct local loopback ICE to bundled go2rtc — no external STUN delay
         this.pcConfig = {
           bundlePolicy: 'max-bundle',
           iceServers: [],
@@ -146,7 +143,6 @@
       }
 
       onclose() {
-        // Ignore intentional WS close after WebRTC is already OPEN
         if (this.wsState === WebSocket.CLOSED || this.pcState === WebSocket.OPEN) {
           return false;
         }
@@ -165,9 +161,74 @@
     let currentStream = '';
     let desiredVolume = 0.85;
     let desiredMuted = false;
+
+    // Dual audio level metering:
+    // 1. WebRTC inbound-rtp stats (works in WebKit even when AudioContext is suspended or video is muted)
+    // 2. Web Audio AnalyserNode routed through silent GainNode(0) -> destination (keeps WebKit audio graph pulling)
     let audioCtx = null;
     let analyser = null;
     let meterTimer = 0;
+    let prevEnergy = null;
+    let prevDuration = null;
+    let smoothedLevel = 0;
+    let loggedFirstLevel = false;
+
+    function rmsToMeter(rms) {
+      if (!Number.isFinite(rms) || rms <= 0.0005) return 0;
+      // Perceptual dB scale: -52 dBFS -> 0, -4 dBFS -> 100
+      const db = 20 * Math.log10(rms);
+      const norm = (db + 52) / 48;
+      return Math.max(0, Math.min(100, Math.round(norm * 100)));
+    }
+
+    async function readWebRtcAudioLevel() {
+      const pc = player?.pc;
+      if (!pc) return null;
+      try {
+        const stats = await pc.getStats();
+        let instant = null;
+        let energyRms = null;
+
+        for (const report of stats.values()) {
+          if (report.type === 'inbound-rtp' && report.kind === 'audio') {
+            if (typeof report.audioLevel === 'number') {
+              instant = report.audioLevel;
+            }
+            if (typeof report.totalAudioEnergy === 'number' && typeof report.totalSamplesDuration === 'number') {
+              if (prevEnergy !== null && prevDuration !== null) {
+                const dE = report.totalAudioEnergy - prevEnergy;
+                const dT = report.totalSamplesDuration - prevDuration;
+                if (dT > 0.01 && dE >= 0) {
+                  energyRms = Math.sqrt(dE / dT);
+                }
+              }
+              prevEnergy = report.totalAudioEnergy;
+              prevDuration = report.totalSamplesDuration;
+            }
+          } else if (report.type === 'track' && report.kind === 'audio' && typeof report.audioLevel === 'number') {
+            if (instant === null) instant = report.audioLevel;
+          }
+        }
+
+        const bestRms = energyRms !== null ? Math.max(energyRms, instant || 0) : instant;
+        if (bestRms !== null) {
+          return rmsToMeter(bestRms);
+        }
+      } catch {}
+      return null;
+    }
+
+    function readAnalyserLevel() {
+      if (!analyser || !audioCtx || audioCtx.state !== 'running') return null;
+      const bins = new Float32Array(analyser.fftSize);
+      analyser.getFloatTimeDomainData(bins);
+      let sum = 0;
+      for (let i = 0; i < bins.length; i++) {
+        sum += bins[i] * bins[i];
+      }
+      const rms = Math.sqrt(sum / bins.length);
+      return rmsToMeter(rms);
+    }
 
     function stopMeter() {
       if (meterTimer) {
@@ -179,34 +240,65 @@
         audioCtx = null;
         analyser = null;
       }
+      prevEnergy = null;
+      prevDuration = null;
+      smoothedLevel = 0;
+      loggedFirstLevel = false;
       post({ type: 'audioLevel', level: 0 });
     }
 
     function startMeter(mediaStream) {
       stopMeter();
       if (!mediaStream || mediaStream.getAudioTracks().length === 0) return;
+
       const Ctx = window.AudioContext || window.webkitAudioContext;
-      if (!Ctx) return;
-      try {
-        audioCtx = new Ctx();
-        const src = audioCtx.createMediaStreamSource(mediaStream);
-        analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 256;
-        src.connect(analyser);
-        const bins = new Uint8Array(analyser.frequencyBinCount);
-        meterTimer = setInterval(() => {
-          if (!analyser) return;
-          analyser.getByteTimeDomainData(bins);
-          let sum = 0;
-          for (let i = 0; i < bins.length; i++) {
-            const norm = (bins[i] - 128) / 128;
-            sum += norm * norm;
+      if (Ctx) {
+        try {
+          audioCtx = new Ctx();
+          const src = audioCtx.createMediaStreamSource(mediaStream);
+          analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 256;
+          // Connect through zero-gain sink so WebKit actively pulls audio frames without double playback
+          const silentSink = audioCtx.createGain();
+          silentSink.gain.value = 0;
+          src.connect(analyser);
+          analyser.connect(silentSink);
+          silentSink.connect(audioCtx.destination);
+          audioCtx.resume().catch(() => {});
+        } catch {
+          audioCtx = null;
+          analyser = null;
+        }
+      }
+
+      let busy = false;
+      meterTimer = setInterval(async () => {
+        if (busy) return;
+        busy = true;
+        try {
+          let level = readAnalyserLevel();
+          if (level === null || level === 0) {
+            const rtcLevel = await readWebRtcAudioLevel();
+            if (rtcLevel !== null) {
+              level = Math.max(level || 0, rtcLevel);
+            }
           }
-          const rms = Math.sqrt(sum / bins.length);
-          const level = Math.min(100, Math.round(rms * 320));
-          post({ type: 'audioLevel', level });
-        }, 90);
-      } catch {}
+          if (level === null) level = 0;
+
+          // Smooth decay so meter and alert detection feel natural
+          smoothedLevel = level >= smoothedLevel
+            ? Math.round(smoothedLevel * 0.35 + level * 0.65)
+            : Math.round(smoothedLevel * 0.65 + level * 0.35);
+
+          if (!loggedFirstLevel && smoothedLevel > 0) {
+            loggedFirstLevel = true;
+            logNative('info', `Audio meter active (level=${smoothedLevel})`);
+          }
+          post({ type: 'audioLevel', level: smoothedLevel });
+        } finally {
+          busy = false;
+        }
+      }, 110);
     }
 
     function syncAudio() {
@@ -253,6 +345,11 @@
       loadStream,
       reconnect() {
         loadStream(currentStream);
+      },
+      resumeAudio() {
+        if (audioCtx && audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(() => {});
+        }
       },
       setVolume(pct) {
         desiredVolume = Math.max(0, Math.min(1, Number(pct) / 100));

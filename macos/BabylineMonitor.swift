@@ -5,7 +5,6 @@ import UserNotifications
 import WebKit
 
 private extension NSToolbarItem.Identifier {
-    static let statusCluster = NSToolbarItem.Identifier("statusCluster")
     static let cameraPicker = NSToolbarItem.Identifier("cameraPicker")
     static let qualitySegment = NSToolbarItem.Identifier("qualitySegment")
     static let miniMode = NSToolbarItem.Identifier("miniMode")
@@ -40,7 +39,7 @@ private final class HoverTrackingView: NSView {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UNUserNotificationCenterDelegate {
     private let manager = Go2RtcManager()
     private var connectSheet: ConnectSheetController?
 
@@ -61,9 +60,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var miniMuteBtn: NSButton!
 
     // Native Toolbar controls
-    private var statusDot: NSView!
-    private var titleLabel: NSTextField!
-    private var statusLabel: NSTextField!
     private var cameraPopup: NSPopUpButton!
     private var qualityControl: NSSegmentedControl!
     private var miniBtn: NSButton!
@@ -106,6 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var alertThreshold: Double = 45
     private var soundAlertActive = false
     private var loudSince: Date?
+    private var alertHoldUntil: Date = .distantPast
     private var lastNotificationAt: Date = .distantPast
     private var statusKind = "idle"
     private var statusText = "Starting…"
@@ -132,6 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        UNUserNotificationCenter.current().delegate = self
         setupMainMenu()
         setupStatusBar()
         setupWindow()
@@ -194,7 +192,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             defer: false
         )
         window.title = "Babyline 8.4"
-        window.titleVisibility = .hidden
+        window.subtitle = "Starting…"
+        window.titleVisibility = .visible
         window.toolbarStyle = .unified
         window.minSize = normalMinSize
         window.isReleasedWhenClosed = false
@@ -294,25 +293,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     private func buildToolbarControls() {
-        statusDot = NSView(frame: NSRect(x: 0, y: 0, width: 9, height: 9))
-        statusDot.wantsLayer = true
-        statusDot.layer?.cornerRadius = 4.5
-        statusDot.layer?.backgroundColor = NSColor.secondaryLabelColor.cgColor
-        statusDot.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            statusDot.widthAnchor.constraint(equalToConstant: 9),
-            statusDot.heightAnchor.constraint(equalToConstant: 9)
-        ])
-
-        titleLabel = NSTextField(labelWithString: "Babyline 8.4")
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        titleLabel.lineBreakMode = .byTruncatingTail
-
-        statusLabel = NSTextField(labelWithString: "Starting…")
-        statusLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
-        statusLabel.textColor = .secondaryLabelColor
-        statusLabel.lineBreakMode = .byTruncatingTail
-
         cameraPopup = NSPopUpButton(frame: .zero, pullsDown: false)
         cameraPopup.controlSize = .regular
         cameraPopup.target = self
@@ -321,11 +301,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         qualityControl = NSSegmentedControl(labels: ["HD", "SD"], trackingMode: .selectOne, target: self, action: #selector(qualitySegmentChanged))
         qualityControl.segmentStyle = .texturedRounded
         qualityControl.selectedSegment = 0
-        qualityControl.setWidth(36, forSegment: 0)
-        qualityControl.setWidth(36, forSegment: 1)
+        qualityControl.setWidth(40, forSegment: 0)
+        qualityControl.setWidth(40, forSegment: 1)
 
-        miniBtn = makeToolbarButton(symbol: "pip.enter", title: "Mini", tooltip: "Mini Mode (⌘⇧M)", action: #selector(toggleMiniMode))
-        floatBtn = makeToolbarButton(symbol: "pin", title: "Float", tooltip: "Float on Top (⌘T)", action: #selector(toggleFloatOnTop))
+        miniBtn = makeToolbarButton(symbol: "pip.enter", title: "", tooltip: "Mini Mode (⌘⇧M)", action: #selector(toggleMiniMode))
+        floatBtn = makeToolbarButton(symbol: "pin", title: "", tooltip: "Float on Top (⌘T)", action: #selector(toggleFloatOnTop))
         accountBtn = makeToolbarButton(symbol: "person.crop.circle", title: "", tooltip: "Tuya Account Settings (⌘,)", action: #selector(openAccountModal))
     }
 
@@ -591,7 +571,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     // MARK: - NSToolbarDelegate
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        var ids: [NSToolbarItem.Identifier] = [.statusCluster, .flexibleSpace]
+        var ids: [NSToolbarItem.Identifier] = [.flexibleSpace]
         if manager.state.cameras.count > 1 {
             ids.append(.cameraPicker)
         }
@@ -600,19 +580,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.statusCluster, .flexibleSpace, .cameraPicker, .qualitySegment, .miniMode, .floatOnTop, .account]
+        [.flexibleSpace, .cameraPicker, .qualitySegment, .miniMode, .floatOnTop, .account]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         let item = NSToolbarItem(itemIdentifier: itemIdentifier)
         switch itemIdentifier {
-        case .statusCluster:
-            let stack = NSStackView(views: [statusDot, titleLabel, statusLabel])
-            stack.orientation = .horizontal
-            stack.alignment = .centerY
-            stack.spacing = 7
-            item.view = stack
-            item.label = "Status"
         case .cameraPicker:
             item.view = cameraPopup
             item.label = "Camera"
@@ -755,7 +728,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
 
         let name = activeCamera?.name ?? "Babyline 8.4"
-        titleLabel.stringValue = name
         window.title = name
 
         emptyOverlay.isHidden = configured
@@ -784,16 +756,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private func setStatus(kind: String, text: String) {
         statusKind = kind
         statusText = kind == "live" ? "\(text) · \(quality.uppercased())" : text
-        statusLabel.stringValue = statusText
-
-        let dotColor: NSColor
+        let indicator: String
         switch kind {
-        case "live": dotColor = .systemGreen
-        case "connecting": dotColor = .systemOrange
-        case "error": dotColor = .systemRed
-        default: dotColor = .secondaryLabelColor
+        case "live": indicator = "● "
+        case "connecting": indicator = "◐ "
+        case "error": indicator = "▲ "
+        default: indicator = ""
         }
-        statusDot.layer?.backgroundColor = dotColor.cgColor
+        window.subtitle = "\(indicator)\(statusText)"
         updateMenuBarUI()
     }
 
@@ -801,7 +771,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         qualityControl.selectedSegment = quality == "sd" ? 1 : 0
 
         floatBtn.image = NSImage(systemSymbolName: alwaysOnTop ? "pin.fill" : "pin", accessibilityDescription: "Float on Top")
-        floatBtn.title = alwaysOnTop ? "Pinned" : "Float"
+        floatBtn.toolTip = alwaysOnTop ? "Unpin from Top (⌘T)" : "Float on Top (⌘T)"
         floatBtn.contentTintColor = alwaysOnTop ? .controlAccentColor : nil
 
         miniBtn.contentTintColor = miniMode ? .controlAccentColor : nil
@@ -948,6 +918,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             NSLayoutConstraint.activate(miniLayoutConstraints)
 
             window.toolbar?.isVisible = false
+            window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.styleMask.insert(.fullSizeContentView)
             miniHud.isHidden = false
@@ -969,6 +940,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             window.minSize = normalMinSize
             window.styleMask.remove(.fullSizeContentView)
             window.titlebarAppearsTransparent = false
+            window.titleVisibility = .visible
             window.toolbar?.isVisible = true
 
             NSLayoutConstraint.deactivate(miniLayoutConstraints)
@@ -1024,8 +996,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     @objc private func alertSwitchChanged() {
         soundAlertEnabled = (alertSwitch.state == .on)
         thresholdSlider.isEnabled = soundAlertEnabled
-        if !soundAlertEnabled {
+        if soundAlertEnabled {
+            requestNotificationPermission()
+            webView.evaluateJavaScript("window.playerApi?.resumeAudio()", completionHandler: nil)
+        } else {
             loudSince = nil
+            alertHoldUntil = .distantPast
             setSoundAlertActive(false)
         }
     }
@@ -1082,16 +1058,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let now = Date()
         if level >= alertThreshold {
             if loudSince == nil { loudSince = now }
-            if let since = loudSince, now.timeIntervalSince(since) >= 1.2 {
+            if let since = loudSince, now.timeIntervalSince(since) >= 0.6 {
+                alertHoldUntil = now.addingTimeInterval(3.5)
                 setSoundAlertActive(true)
-                if now.timeIntervalSince(lastNotificationAt) >= 20 {
+                if now.timeIntervalSince(lastNotificationAt) >= 15 {
                     lastNotificationAt = now
+                    NSSound(named: NSSound.Name("Glass"))?.play()
+                    NSApp.requestUserAttention(.informationalRequest)
                     postNotification(title: activeCamera?.name ?? "Babyline 8.4", body: "Sound detected in nursery")
                 }
             }
         } else {
             loudSince = nil
-            setSoundAlertActive(false)
+            if now >= alertHoldUntil {
+                setSoundAlertActive(false)
+            }
         }
     }
 
@@ -1182,7 +1163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     // MARK: - Notifications & WKUIDelegate
 
     private func requestNotificationPermission() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
     private func postNotification(title: String, body: String) {
@@ -1192,6 +1173,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         content.sound = .default
         let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound, .list])
     }
 
     func webView(
