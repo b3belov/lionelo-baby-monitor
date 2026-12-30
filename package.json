@@ -1,0 +1,15 @@
+{
+  "name": "lionelo-baby-monitor",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local PC/Mac viewer for Lionelo Babyline 8.4 (Tuya) powered by go2rtc",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "install-go2rtc": "node scripts/install-go2rtc.mjs",
+    "build:mac": "zsh macos/build-app.sh"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Babyline 8.4 — Baby Monitor</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar" id="topbar">
+      <div class="brand">
+        <span class="status-dot" id="status-dot" data-state="idle" aria-hidden="true"></span>
+        <h1 class="app-title" id="camera-title">Babyline 8.4</h1>
+        <span class="status-pill" id="status-text" role="status" aria-live="polite">Starting…</span>
+      </div>
+
+      <div class="topbar-actions">
+        <select id="camera-select" class="mac-select" aria-label="Select camera" hidden></select>
+
+        <div class="mac-segmented" role="group" aria-label="Stream quality">
+          <button type="button" id="btn-hd" class="mac-seg-btn" aria-pressed="true" disabled>HD</button>
+          <button type="button" id="btn-sd" class="mac-seg-btn" aria-pressed="false" disabled>SD</button>
+        </div>
+
+        <button type="button" id="btn-mini" class="mac-btn mac-btn-icon-label" aria-pressed="false" title="Mini Mode (⌘⇧M)" hidden>
+          <svg class="sf-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2"/>
+            <rect x="7.5" y="7.25" width="5" height="4" rx="1" fill="currentColor" stroke="none"/>
+          </svg>
+          <span class="btn-text">Mini</span>
+        </button>
+
+        <button type="button" id="btn-pip" class="mac-btn mac-btn-icon-label" aria-pressed="false" title="Float on Top (⌘T)" disabled>
+          <svg class="sf-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M5.5 2.75h5l-.75 3.75 2 1.75v1H4.25v-1l2-1.75-.75-3.75Z"/>
+            <path d="M8 9.25v4"/>
+          </svg>
+          <span class="btn-text" id="pip-label">Float</span>
+        </button>
+
+        <button
+          type="button"
+          id="btn-connect-open"
+          class="mac-btn mac-btn-icon-only"
+          command="show-modal"
+          commandfor="connect-dialog"
+          title="Tuya Account Settings (⌘,)"
+          aria-label="Tuya Account Settings"
+        >
+          <svg class="sf-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="8" cy="5.5" r="2.5"/>
+            <path d="M3.25 13.25c.6-2.2 2.4-3.5 4.75-3.5s4.15 1.3 4.75 3.5"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="stage-wrap">
+      <section class="stage-shell" id="stage-shell" aria-label="Live baby monitor video">
+        <div class="video-host" id="video-host"></div>
+
+        <div class="empty-state" id="empty-state">
+          <div class="empty-card">
+            <div class="empty-emblem" aria-hidden="true">
+              <svg viewBox="0 0 24 24">
+                <rect x="2.5" y="5.5" width="13.5" height="13" rx="3"/>
+                <path d="M16 10l5.5-3v10L16 14z"/>
+              </svg>
+            </div>
+            <h2>Connect your Tuya Smart account</h2>
+            <p>
+              Sign in locally on this computer to pull the live 1080p stream from your
+              <strong>Babyline 8.4</strong>. Credentials stay on disk in <code>go2rtc.yaml</code>.
+            </p>
+            <p class="lan-hint" id="lan-hint">Scanning local Wi-Fi for camera…</p>
+            <button
+              type="button"
+              id="btn-empty-connect"
+              class="mac-btn mac-btn-primary mac-btn-lg"
+              command="show-modal"
+              commandfor="connect-dialog"
+            >
+              Connect Tuya Smart
+            </button>
+          </div>
+        </div>
+
+        <button type="button" class="hud-pill unmute-pill" id="unmute-pill" hidden>
+          <svg class="sf-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M2.5 6h2.6l3.4-2.75v9.5L5.1 10H2.5a.75.75 0 0 1-.75-.75v-2.5A.75.75 0 0 1 2.5 6Z"/>
+            <path d="M11.2 5.6a3.4 3.4 0 0 1 0 4.8"/>
+            <path d="M13 3.8a6 6 0 0 1 0 8.4"/>
+          </svg>
+          <span>Click to enable sound</span>
+        </button>
+
+        <div class="hud-pill alert-banner" id="alert-banner" role="alert" hidden>
+          <svg class="sf-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 2.25a3.5 3.5 0 0 1 3.5 3.5v2.6l1.1 1.65a.5.5 0 0 1-.42.75H3.82a.5.5 0 0 1-.42-.75L4.5 8.35v-2.6A3.5 3.5 0 0 1 8 2.25Z"/>
+            <path d="M6.5 12.25a1.5 1.5 0 0 0 3 0"/>
+          </svg>
+          <span>Sound detected in nursery</span>
+        </div>
+
+        <div class="mini-hud" id="mini-hud" hidden>
+          <button type="button" class="mini-hud-btn" id="btn-mini-mute" title="Mute / Unmute" aria-label="Mute or unmute">
+            <svg class="sf-icon" id="mini-mute-icon-on" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M2.5 6h2.6l3.4-2.75v9.5L5.1 10H2.5a.75.75 0 0 1-.75-.75v-2.5A.75.75 0 0 1 2.5 6Z"/>
+              <path d="M11.2 5.6a3.4 3.4 0 0 1 0 4.8"/>
+            </svg>
+            <svg class="sf-icon is-hidden" id="mini-mute-icon-off" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M2.5 6h2.6l3.4-2.75v9.5L5.1 10H2.5a.75.75 0 0 1-.75-.75v-2.5A.75.75 0 0 1 2.5 6Z"/>
+              <path d="M11 6l3 4M14 6l-3 4"/>
+            </svg>
+          </button>
+          <button type="button" class="mini-hud-btn" id="mini-restore-pill" title="Exit Mini Mode" aria-label="Exit Mini Mode">
+            <svg class="sf-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M6 2.75H2.75V6M10 2.75h3.25V6M6 13.25H2.75V10M10 13.25h3.25V10"/>
+            </svg>
+            <span>Expand</span>
+          </button>
+        </div>
+      </section>
+
+      <footer class="controls-bar" aria-label="Monitor controls">
+        <div class="control-group audio-group">
+          <button type="button" id="btn-mute" class="mac-btn mac-btn-icon-label" aria-pressed="false" title="Mute or unmute audio (⌘⇧A)" disabled>
+            <svg class="sf-icon" id="mute-icon-on" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M2.5 6h2.6l3.4-2.75v9.5L5.1 10H2.5a.75.75 0 0 1-.75-.75v-2.5A.75.75 0 0 1 2.5 6Z"/>
+              <path d="M11 5.75a3.2 3.2 0 0 1 0 4.5"/>
+              <path d="M12.9 3.9a5.8 5.8 0 0 1 0 8.2"/>
+            </svg>
+            <svg class="sf-icon is-hidden" id="mute-icon-off" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M2.5 6h2.6l3.4-2.75v9.5L5.1 10H2.5a.75.75 0 0 1-.75-.75v-2.5A.75.75 0 0 1 2.5 6Z"/>
+              <path d="M11 6l3 4M14 6l-3 4"/>
+            </svg>
+            <span class="btn-text" id="mute-label">Mute</span>
+          </button>
+
+          <label class="mac-slider-wrap" for="volume-slider" title="Volume">
+            <span class="sr-only">Volume</span>
+            <input type="range" id="volume-slider" class="mac-slider" min="0" max="100" value="85" disabled>
+          </label>
+
+          <div class="meter-wrap" title="Live nursery audio level">
+            <div class="meter-track">
+              <progress id="audio-meter" max="100" value="0">0%</progress>
+              <span class="meter-threshold-mark" id="meter-threshold-mark" aria-hidden="true"></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="control-divider" aria-hidden="true"></div>
+
+        <div class="control-group alert-group" id="alert-group">
+          <label class="mac-switch-label" for="alert-toggle" title="Send macOS alert when nursery noise crosses threshold">
+            <input type="checkbox" id="alert-toggle" switch>
+            <span>Alert</span>
+          </label>
+          <label class="mac-slider-wrap threshold-wrap" for="alert-threshold" title="Sound alert threshold">
+            <span class="sr-only">Sound alert threshold</span>
+            <input type="range" id="alert-threshold" class="mac-slider compact" min="10" max="90" value="45">
+          </label>
+        </div>
+
+        <div class="control-divider" aria-hidden="true"></div>
+
+        <div class="control-group action-group">
+          <button type="button" id="btn-snapshot" class="mac-btn mac-btn-icon-only" title="Save snapshot to Desktop" aria-label="Save snapshot" disabled>
+            <svg class="sf-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M2.25 5.25A1.5 1.5 0 0 1 3.75 3.75h1.4l.85-1.25h4l.85 1.25h1.4a1.5 1.5 0 0 1 1.5 1.5v6a1.5 1.5 0 0 1-1.5 1.5h-8.5a1.5 1.5 0 0 1-1.5-1.5v-6Z"/>
+              <circle cx="8" cy="8.25" r="2.25"/>
+            </svg>
+          </button>
+
+          <button type="button" id="btn-fullscreen" class="mac-btn mac-btn-icon-only" title="Fullscreen" aria-label="Fullscreen" disabled>
+            <svg class="sf-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M5.75 2.5H2.5v3.25M10.25 2.5h3.25v3.25M5.75 13.5H2.5v-3.25M10.25 13.5h3.25v-3.25"/>
+            </svg>
+          </button>
+
+          <button type="button" id="btn-reconnect" class="mac-btn mac-btn-icon-only" title="Reconnect stream (⌘R)" aria-label="Reconnect stream" disabled>
+            <svg class="sf-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M13 8a5 5 0 1 1-1.35-3.42"/>
+              <path d="M13 2.75v2.75h-2.75"/>
+            </svg>
+          </button>
+
+          <button type="button" id="btn-copy-rtsp" class="mac-btn mac-btn-icon-label" title="Copy local RTSP URL for VLC / IINA / OBS" disabled>
+            <svg class="sf-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M6.5 9.5l3-3"/>
+              <path d="M4.8 11.2a2.5 2.5 0 0 1 0-3.54l1.4-1.4a2.5 2.5 0 0 1 3.54 0"/>
+              <path d="M11.2 4.8a2.5 2.5 0 0 1 0 3.54l-1.4 1.4a2.5 2.5 0 0 1-3.54 0"/>
+            </svg>
+            <span class="btn-text" id="rtsp-label">RTSP</span>
+          </button>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <dialog id="connect-dialog" closedby="any" aria-labelledby="connect-dialog-title">
+    <div class="dialog-header">
+      <h1 id="connect-dialog-title">Connect Tuya Smart</h1>
+      <button type="button" class="mac-close-btn" id="btn-dialog-close" command="close" commandfor="connect-dialog" aria-label="Close">
+        <svg class="sf-icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M4.25 4.25l7.5 7.5M11.75 4.25l-7.5 7.5"/>
+        </svg>
+      </button>
+    </div>
+
+    <form id="connect-form" class="connect-form">
+      <p class="dialog-note">
+        Use your <strong>Tuya Smart</strong> email and password (not Smart Life or Lionelo Smart).
+        Stored locally only in <code>go2rtc.yaml</code>.
+      </p>
+
+      <div class="field">
+        <label for="tuya-email">Tuya Smart Email</label>
+        <input
+          type="email"
+          id="tuya-email"
+          name="email"
+          autocomplete="username"
+          spellcheck="false"
+          enterkeyhint="next"
+          placeholder="you@example.com"
+          required
+          autofocus
+        >
+      </div>
+
+      <div class="field">
+        <label for="tuya-password">Password</label>
+        <div class="password-row">
+          <input
+            type="password"
+            id="tuya-password"
+            name="password"
+            autocomplete="current-password"
+            enterkeyhint="done"
+            required
+          >
+          <button type="button" id="btn-toggle-pw" class="mac-btn" aria-pressed="false">
+            Show
+          </button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="tuya-region">Tuya Region</label>
+        <select id="tuya-region" name="region" class="mac-select full">
+          <option value="auto">Auto-detect (recommended)</option>
+          <option value="protect-eu.ismartlife.me">Central Europe (protect-eu.ismartlife.me)</option>
+          <option value="protect-we.ismartlife.me">East Europe (protect-we.ismartlife.me)</option>
+          <option value="protect-us.ismartlife.me">West America (protect-us.ismartlife.me)</option>
+          <option value="protect-ue.ismartlife.me">East America (protect-ue.ismartlife.me)</option>
+          <option value="protect-in.ismartlife.me">India (protect-in.ismartlife.me)</option>
+          <option value="protect-sg.ismartlife.me">Singapore (protect-sg.ismartlife.me)</option>
+          <option value="protect.ismartlife.me">China (protect.ismartlife.me)</option>
+        </select>
+      </div>
+
+      <details class="advanced-details">
+        <summary>Advanced: local camera ID fallback</summary>
+        <div class="field">
+          <label for="tuya-device-id">Device ID (optional — auto-discovered)</label>
+          <input
+            type="text"
+            id="tuya-device-id"
+            name="deviceId"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Detected automatically if on Wi-Fi"
+          >
+        </div>
+      </details>
+
+      <p class="form-error" id="connect-error" role="alert" hidden></p>
+
+      <div class="dialog-actions">
+        <button type="button" id="btn-disconnect" class="mac-btn mac-btn-danger" hidden>
+          Sign Out
+        </button>
+        <div class="dialog-actions-right">
+          <button type="button" id="btn-cancel-dialog" class="mac-btn" command="close" commandfor="connect-dialog">
+            Cancel
+          </button>
+          <button type="submit" id="btn-connect-submit" class="mac-btn mac-btn-primary">
+            Connect Camera
+          </button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

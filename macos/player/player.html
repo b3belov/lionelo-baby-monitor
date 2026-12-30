@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Video Canvas</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #000000;
+      user-select: none;
+    }
+    #host {
+      position: fixed;
+      inset: 0;
+      background: #000000;
+    }
+    baby-video {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    video {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #000000;
+    }
+    html.mini video {
+      object-fit: cover;
+    }
+  </style>
+</head>
+<body>
+  <div id="host"></div>
+  <script type="module">
+    import { VideoRTC } from './video-rtc.js';
+
+    const bridge = window.webkit?.messageHandlers?.nativeApp || null;
+    function post(msg) {
+      try { bridge?.postMessage(msg); } catch {}
+    }
+    function logNative(level, text) {
+      post({ type: 'log', level, text: String(text) });
+    }
+
+    class BabyVideo extends VideoRTC {
+      constructor() {
+        super();
+        this.background = true;
+        this.visibilityCheck = false;
+        // Run WebRTC dedicated (avoids MSE FLAC SourceBuffer failure in WebKit closing the shared signaling WS)
+        this.mode = 'webrtc';
+        this.media = 'video,audio';
+        this.RECONNECT_TIMEOUT = 4000;
+        // Remove 'flac' so any fallback MSE uses native WebKit AAC (mp4a.40.2)
+        this.CODECS = [
+          'avc1.640029',
+          'avc1.64002A',
+          'avc1.640033',
+          'hvc1.1.6.L153.B0',
+          'mp4a.40.2',
+          'mp4a.40.5',
+          'opus'
+        ];
+        // Direct local loopback ICE to bundled go2rtc — no external STUN delay
+        this.pcConfig = {
+          bundlePolicy: 'max-bundle',
+          iceServers: [],
+          sdpSemantics: 'unified-plan'
+        };
+        this.onState = null;
+        this.onStream = null;
+        this.webrtcFailTimer = 0;
+        this.fallbackAttempted = false;
+      }
+
+      oninit() {
+        super.oninit();
+        this.video.controls = false;
+        this.video.playsInline = true;
+        this.video.autoplay = true;
+      }
+
+      clearFallbackTimer() {
+        if (this.webrtcFailTimer) {
+          clearTimeout(this.webrtcFailTimer);
+          this.webrtcFailTimer = 0;
+        }
+      }
+
+      onconnect() {
+        const ok = super.onconnect();
+        if (ok) {
+          this.onState?.('connecting', 'Connecting…');
+          this.clearFallbackTimer();
+          if (this.mode === 'webrtc' && !this.fallbackAttempted) {
+            this.webrtcFailTimer = setTimeout(() => {
+              if (this.pcState !== WebSocket.OPEN && this.isConnected) {
+                logNative('warn', 'WebRTC timed out after 10s, switching to MSE fallback');
+                this.fallbackAttempted = true;
+                this.mode = 'mse';
+                this.ondisconnect();
+                this.onconnect();
+              }
+            }, 10000);
+          }
+        }
+        return ok;
+      }
+
+      ondisconnect() {
+        this.clearFallbackTimer();
+        super.ondisconnect();
+      }
+
+      onopen() {
+        const ok = super.onopen();
+        this.onmessage.native = (msg) => {
+          if (msg.type === 'error') {
+            logNative('error', `go2rtc error: ${msg.value}`);
+            this.onState?.('error', msg.value || 'Stream error');
+          } else if (['mse', 'hls', 'mp4', 'mjpeg'].includes(msg.type)) {
+            this.clearFallbackTimer();
+            logNative('info', `Stream active via ${msg.type.toUpperCase()}: ${msg.value}`);
+            this.onState?.('live', `Live · ${msg.type.toUpperCase()}`);
+          }
+        };
+        return ok;
+      }
+
+      onpcvideo(ev) {
+        this.clearFallbackTimer();
+        super.onpcvideo(ev);
+        if (this.pcState === WebSocket.OPEN) {
+          logNative('info', 'Stream active via WebRTC');
+          this.onState?.('live', 'Live · WebRTC');
+        }
+        if (this.video?.srcObject) {
+          this.onStream?.(this.video.srcObject);
+        }
+      }
+
+      onclose() {
+        // Ignore intentional WS close after WebRTC is already OPEN
+        if (this.wsState === WebSocket.CLOSED || this.pcState === WebSocket.OPEN) {
+          return false;
+        }
+        logNative('warn', 'Signaling WS closed, scheduling reconnect');
+        if (this.wsURL) {
+          this.onState?.('connecting', 'Reconnecting…');
+        }
+        return super.onclose();
+      }
+    }
+
+    customElements.define('baby-video', BabyVideo);
+
+    const host = document.getElementById('host');
+    let player = null;
+    let currentStream = '';
+    let desiredVolume = 0.85;
+    let desiredMuted = false;
+    let audioCtx = null;
+    let analyser = null;
+    let meterTimer = 0;
+
+    function stopMeter() {
+      if (meterTimer) {
+        clearInterval(meterTimer);
+        meterTimer = 0;
+      }
+      if (audioCtx) {
+        audioCtx.close().catch(() => {});
+        audioCtx = null;
+        analyser = null;
+      }
+      post({ type: 'audioLevel', level: 0 });
+    }
+
+    function startMeter(mediaStream) {
+      stopMeter();
+      if (!mediaStream || mediaStream.getAudioTracks().length === 0) return;
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      try {
+        audioCtx = new Ctx();
+        const src = audioCtx.createMediaStreamSource(mediaStream);
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        src.connect(analyser);
+        const bins = new Uint8Array(analyser.frequencyBinCount);
+        meterTimer = setInterval(() => {
+          if (!analyser) return;
+          analyser.getByteTimeDomainData(bins);
+          let sum = 0;
+          for (let i = 0; i < bins.length; i++) {
+            const norm = (bins[i] - 128) / 128;
+            sum += norm * norm;
+          }
+          const rms = Math.sqrt(sum / bins.length);
+          const level = Math.min(100, Math.round(rms * 320));
+          post({ type: 'audioLevel', level });
+        }, 90);
+      } catch {}
+    }
+
+    function syncAudio() {
+      const v = player?.video;
+      if (!v) return;
+      v.volume = desiredVolume;
+      v.muted = desiredMuted || desiredVolume === 0;
+      post({ type: 'audioState', muted: v.muted, volume: Math.round(v.volume * 100) });
+    }
+
+    function loadStream(streamName) {
+      currentStream = streamName || '';
+      stopMeter();
+      if (player) {
+        player.ondisconnect();
+        player = null;
+      }
+      host.replaceChildren();
+      if (!currentStream) {
+        post({ type: 'status', kind: 'idle', text: 'Not connected' });
+        return;
+      }
+
+      const p = document.createElement('baby-video');
+      p.onState = (kind, text) => post({ type: 'status', kind, text });
+      p.onStream = (stream) => startMeter(stream);
+      host.appendChild(p);
+      player = p;
+
+      p.video.volume = desiredVolume;
+      p.video.muted = desiredMuted;
+      p.video.addEventListener('volumechange', () => {
+        post({ type: 'audioState', muted: p.video.muted || p.video.volume === 0, volume: Math.round(p.video.volume * 100) });
+      });
+      p.video.addEventListener('playing', () => {
+        if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+        post({ type: 'audioState', muted: p.video.muted || p.video.volume === 0, volume: Math.round(p.video.volume * 100) });
+      });
+
+      p.src = `/api/ws?src=${encodeURIComponent(currentStream)}`;
+    }
+
+    window.playerApi = {
+      loadStream,
+      reconnect() {
+        loadStream(currentStream);
+      },
+      setVolume(pct) {
+        desiredVolume = Math.max(0, Math.min(1, Number(pct) / 100));
+        if (desiredVolume > 0) desiredMuted = false;
+        syncAudio();
+        if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      },
+      setMuted(muted) {
+        desiredMuted = Boolean(muted);
+        if (!desiredMuted && desiredVolume === 0) desiredVolume = 0.85;
+        syncAudio();
+        if (!desiredMuted && player?.video) {
+          player.video.play().catch(() => {});
+          if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+        }
+      },
+      setMini(mini) {
+        document.documentElement.classList.toggle('mini', Boolean(mini));
+      },
+      takeSnapshot() {
+        const v = player?.video;
+        if (!v || !v.videoWidth) return;
+        const canvas = document.createElement('canvas');
+        canvas.width = v.videoWidth;
+        canvas.height = v.videoHeight;
+        canvas.getContext('2d').drawImage(v, 0, 0);
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        post({ type: 'snapshot', filename: `babyline-${stamp}.png`, dataUrl: canvas.toDataURL('image/png') });
+      }
+    };
+
+    document.addEventListener('mousedown', (e) => {
+      if (e.button === 0 && document.documentElement.classList.contains('mini')) {
+        post({ type: 'startWindowDrag' });
+      }
+    });
+
+    window.addEventListener('beforeunload', () => {
+      stopMeter();
+      player?.ondisconnect();
+    });
+
+    const initialSrc = new URLSearchParams(location.search).get('src');
+    if (initialSrc) loadStream(initialSrc);
+    post({ type: 'playerReady' });
+  </script>
+</body>
+</html>

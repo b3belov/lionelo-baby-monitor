@@ -1,0 +1,14 @@
+# Local credentials & runtime state (never commit)
+go2rtc.yaml
+.local-cameras.json
+
+# Downloaded platform binary & native build artifacts
+bin/
+dist/
+macos/build/
+
+# Local artifacts & OS files
+docs/local/
+node_modules/
+.DS_Store
+*.log

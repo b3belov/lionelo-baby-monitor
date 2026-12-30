@@ -1,0 +1,1217 @@
+import AppKit
+import Darwin
+import Foundation
+import UserNotifications
+import WebKit
+
+private extension NSToolbarItem.Identifier {
+    static let statusCluster = NSToolbarItem.Identifier("statusCluster")
+    static let cameraPicker = NSToolbarItem.Identifier("cameraPicker")
+    static let qualitySegment = NSToolbarItem.Identifier("qualitySegment")
+    static let miniMode = NSToolbarItem.Identifier("miniMode")
+    static let floatOnTop = NSToolbarItem.Identifier("floatOnTop")
+    static let account = NSToolbarItem.Identifier("account")
+}
+
+private final class HoverTrackingView: NSView {
+    var onHoverChanged: ((Bool) -> Void)?
+    private var tracking: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChanged?(false)
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    private let manager = Go2RtcManager()
+    private var connectSheet: ConnectSheetController?
+
+    private var window: NSWindow!
+    private var rootView: NSView!
+    private var toolbar: NSToolbar!
+    private var stageContainer: HoverTrackingView!
+    private var webView: WKWebView!
+    private var bottomBar: NSVisualEffectView!
+    private var bottomDivider: NSBox!
+    private var normalLayoutConstraints: [NSLayoutConstraint] = []
+    private var miniLayoutConstraints: [NSLayoutConstraint] = []
+
+    // Empty state & native HUD overlays over video
+    private var emptyOverlay: NSView!
+    private var alertPill: NSVisualEffectView!
+    private var miniHud: NSVisualEffectView!
+    private var miniMuteBtn: NSButton!
+
+    // Native Toolbar controls
+    private var statusDot: NSView!
+    private var titleLabel: NSTextField!
+    private var statusLabel: NSTextField!
+    private var cameraPopup: NSPopUpButton!
+    private var qualityControl: NSSegmentedControl!
+    private var miniBtn: NSButton!
+    private var floatBtn: NSButton!
+    private var accountBtn: NSButton!
+
+    // Native Bottom Bar controls
+    private var muteBtn: NSButton!
+    private var volumeSlider: NSSlider!
+    private var levelIndicator: NSLevelIndicator!
+    private var alertSwitch: NSSwitch!
+    private var thresholdSlider: NSSlider!
+    private var snapshotBtn: NSButton!
+    private var fullscreenBtn: NSButton!
+    private var reconnectBtn: NSButton!
+    private var rtspBtn: NSButton!
+
+    // Menu Bar (NSStatusItem)
+    private var statusItem: NSStatusItem!
+    private var statusHeaderItem: NSMenuItem!
+    private var toggleWindowItem: NSMenuItem!
+    private var floatOnTopItem: NSMenuItem!
+    private var miniModeItem: NSMenuItem!
+    private var muteItem: NSMenuItem!
+    private var hdItem: NSMenuItem!
+    private var sdItem: NSMenuItem!
+
+    // State
+    private let normalMinSize = NSSize(width: 680, height: 420)
+    private let miniMinSize = NSSize(width: 240, height: 135)
+    private let defaultMiniSize = NSSize(width: 320, height: 180)
+    private let defaultNormalSize = NSSize(width: 960, height: 600)
+
+    private var activeCameraIndex = 0
+    private var quality: String = "hd"
+    private var muted = false
+    private var alwaysOnTop = false
+    private var miniMode = false
+    private var soundAlertEnabled = false
+    private var alertThreshold: Double = 45
+    private var soundAlertActive = false
+    private var loudSince: Date?
+    private var lastNotificationAt: Date = .distantPast
+    private var statusKind = "idle"
+    private var statusText = "Starting…"
+    private var playerLoaded = false
+    private var normalWindowFrame: NSRect?
+    private var isQuitting = false
+
+    private var activeCamera: CameraRecord? {
+        guard activeCameraIndex >= 0 && activeCameraIndex < manager.state.cameras.count else { return nil }
+        return manager.state.cameras[activeCameraIndex]
+    }
+
+    private var activeStreamName: String? {
+        guard let cam = activeCamera else { return nil }
+        return quality == "sd" ? cam.sdStream : cam.hdStream
+    }
+
+    private var activeRtspURL: String {
+        guard let cam = activeCamera else { return "" }
+        return quality == "sd" ? cam.rtspSd : cam.rtspHd
+    }
+
+    // MARK: - Lifecycle
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        setupMainMenu()
+        setupStatusBar()
+        setupWindow()
+        requestNotificationPermission()
+
+        connectSheet = ConnectSheetController(
+            manager: manager,
+            onConnected: { [weak self] _ in
+                self?.activeCameraIndex = 0
+                self?.syncCameraUI(reloadStream: true)
+            },
+            onDisconnected: { [weak self] in
+                self?.activeCameraIndex = 0
+                self?.syncCameraUI(reloadStream: true)
+            }
+        )
+
+        Task { [weak self] in
+            await self?.bootGo2rtc()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showMainWindow()
+        return true
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        isQuitting = true
+        manager.stop()
+    }
+
+    private func bootGo2rtc() async {
+        setStatus(kind: "connecting", text: "Starting streamer…")
+        do {
+            try await manager.start()
+            syncCameraUI(reloadStream: false)
+            let url = manager.playerURL(streamName: activeStreamName)
+            webView.load(URLRequest(url: url))
+            if manager.state.cameras.isEmpty {
+                setStatus(kind: "idle", text: "Sign in to Tuya Smart")
+            }
+        } catch {
+            setStatus(kind: "error", text: error.localizedDescription)
+        }
+    }
+
+    // MARK: - Native Window, Toolbar & Bottom Control Bar
+
+    private func setupWindow() {
+        let contentRect = NSRect(origin: .zero, size: defaultNormalSize)
+        window = NSWindow(
+            contentRect: contentRect,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Babyline 8.4"
+        window.titleVisibility = .hidden
+        window.toolbarStyle = .unified
+        window.minSize = normalMinSize
+        window.isReleasedWhenClosed = false
+        window.isRestorable = false
+        window.delegate = self
+        window.center()
+
+        if let saved = UserDefaults.standard.string(forKey: "BabylineNormalFrame") {
+            let rect = NSRectFromString(saved)
+            if rect.width >= normalMinSize.width && rect.height >= normalMinSize.height {
+                window.setFrame(rect, display: false)
+            }
+        }
+
+        buildToolbarControls()
+        toolbar = NSToolbar(identifier: "BabylineMainToolbar")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        toolbar.allowsUserCustomization = false
+        window.toolbar = toolbar
+
+        rootView = NSView(frame: contentRect)
+        rootView.translatesAutoresizingMaskIntoConstraints = false
+        window.contentView = rootView
+
+        // Stage container (video + native overlays)
+        stageContainer = HoverTrackingView()
+        stageContainer.translatesAutoresizingMaskIntoConstraints = false
+        stageContainer.wantsLayer = true
+        stageContainer.layer?.backgroundColor = NSColor.black.cgColor
+        stageContainer.onHoverChanged = { [weak self] hovering in
+            guard let self, self.miniMode else { return }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.15
+                self.miniHud.animator().alphaValue = hovering ? 1.0 : 0.0
+            }
+        }
+
+        let userContent = WKUserContentController()
+        userContent.add(self, name: "nativeApp")
+        let config = WKWebViewConfiguration()
+        config.userContentController = userContent
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.allowsAirPlayForMediaPlayback = true
+        config.preferences.isElementFullscreenEnabled = true
+
+        webView = WKWebView(frame: .zero, configuration: config)
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.setValue(false, forKey: "drawsBackground")
+        stageContainer.addSubview(webView)
+
+        buildEmptyOverlay()
+        buildAlertPill()
+        buildMiniHud()
+
+        bottomDivider = NSBox()
+        bottomDivider.boxType = .separator
+        bottomDivider.translatesAutoresizingMaskIntoConstraints = false
+
+        bottomBar = buildBottomBar()
+        bottomBar.translatesAutoresizingMaskIntoConstraints = false
+
+        rootView.addSubview(stageContainer)
+        rootView.addSubview(bottomDivider)
+        rootView.addSubview(bottomBar)
+
+        NSLayoutConstraint.activate([
+            stageContainer.topAnchor.constraint(equalTo: rootView.topAnchor),
+            stageContainer.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            stageContainer.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+
+            webView.topAnchor.constraint(equalTo: stageContainer.topAnchor),
+            webView.leadingAnchor.constraint(equalTo: stageContainer.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: stageContainer.trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: stageContainer.bottomAnchor)
+        ])
+
+        normalLayoutConstraints = [
+            stageContainer.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor),
+            bottomDivider.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            bottomDivider.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            bottomDivider.bottomAnchor.constraint(equalTo: bottomBar.topAnchor),
+            bottomBar.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            bottomBar.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            bottomBar.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
+            bottomBar.heightAnchor.constraint(equalToConstant: 44)
+        ]
+        miniLayoutConstraints = [
+            stageContainer.bottomAnchor.constraint(equalTo: rootView.bottomAnchor)
+        ]
+        NSLayoutConstraint.activate(normalLayoutConstraints)
+
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func buildToolbarControls() {
+        statusDot = NSView(frame: NSRect(x: 0, y: 0, width: 9, height: 9))
+        statusDot.wantsLayer = true
+        statusDot.layer?.cornerRadius = 4.5
+        statusDot.layer?.backgroundColor = NSColor.secondaryLabelColor.cgColor
+        statusDot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            statusDot.widthAnchor.constraint(equalToConstant: 9),
+            statusDot.heightAnchor.constraint(equalToConstant: 9)
+        ])
+
+        titleLabel = NSTextField(labelWithString: "Babyline 8.4")
+        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.lineBreakMode = .byTruncatingTail
+
+        statusLabel = NSTextField(labelWithString: "Starting…")
+        statusLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.lineBreakMode = .byTruncatingTail
+
+        cameraPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        cameraPopup.controlSize = .regular
+        cameraPopup.target = self
+        cameraPopup.action = #selector(cameraSelectionChanged)
+
+        qualityControl = NSSegmentedControl(labels: ["HD", "SD"], trackingMode: .selectOne, target: self, action: #selector(qualitySegmentChanged))
+        qualityControl.segmentStyle = .texturedRounded
+        qualityControl.selectedSegment = 0
+        qualityControl.setWidth(36, forSegment: 0)
+        qualityControl.setWidth(36, forSegment: 1)
+
+        miniBtn = makeToolbarButton(symbol: "pip.enter", title: "Mini", tooltip: "Mini Mode (⌘⇧M)", action: #selector(toggleMiniMode))
+        floatBtn = makeToolbarButton(symbol: "pin", title: "Float", tooltip: "Float on Top (⌘T)", action: #selector(toggleFloatOnTop))
+        accountBtn = makeToolbarButton(symbol: "person.crop.circle", title: "", tooltip: "Tuya Account Settings (⌘,)", action: #selector(openAccountModal))
+    }
+
+    private func makeToolbarButton(symbol: String, title: String, tooltip: String, action: Selector) -> NSButton {
+        let btn = NSButton(frame: .zero)
+        btn.bezelStyle = .texturedRounded
+        btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        btn.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        btn.title = title
+        btn.toolTip = tooltip
+        btn.target = self
+        btn.action = action
+        return btn
+    }
+
+    private func buildBottomBar() -> NSVisualEffectView {
+        let bar = NSVisualEffectView()
+        bar.material = .headerView
+        bar.blendingMode = .withinWindow
+        bar.state = .followsWindowActiveState
+
+        muteBtn = NSButton(frame: .zero)
+        muteBtn.bezelStyle = .rounded
+        muteBtn.image = NSImage(systemSymbolName: "speaker.wave.2.fill", accessibilityDescription: "Mute")
+        muteBtn.imagePosition = .imageLeading
+        muteBtn.title = "Mute"
+        muteBtn.toolTip = "Mute / Unmute Audio (⌘⇧A)"
+        muteBtn.target = self
+        muteBtn.action = #selector(toggleMute)
+
+        volumeSlider = NSSlider(value: 85, minValue: 0, maxValue: 100, target: self, action: #selector(volumeChanged))
+        volumeSlider.controlSize = .small
+        volumeSlider.isContinuous = true
+        volumeSlider.toolTip = "Volume"
+        volumeSlider.translatesAutoresizingMaskIntoConstraints = false
+        volumeSlider.widthAnchor.constraint(equalToConstant: 78).isActive = true
+
+        levelIndicator = NSLevelIndicator()
+        levelIndicator.levelIndicatorStyle = .continuousCapacity
+        levelIndicator.minValue = 0
+        levelIndicator.maxValue = 100
+        levelIndicator.warningValue = alertThreshold
+        levelIndicator.criticalValue = 88
+        levelIndicator.doubleValue = 0
+        levelIndicator.toolTip = "Live nursery audio level"
+        levelIndicator.translatesAutoresizingMaskIntoConstraints = false
+        levelIndicator.widthAnchor.constraint(equalToConstant: 64).isActive = true
+        levelIndicator.heightAnchor.constraint(equalToConstant: 12).isActive = true
+
+        let div1 = makeVerticalSeparator()
+
+        alertSwitch = NSSwitch()
+        alertSwitch.controlSize = .small
+        alertSwitch.state = .off
+        alertSwitch.toolTip = "Notify when nursery sound crosses threshold"
+        alertSwitch.target = self
+        alertSwitch.action = #selector(alertSwitchChanged)
+
+        let alertText = NSTextField(labelWithString: "Alert")
+        alertText.font = .systemFont(ofSize: 12, weight: .medium)
+        alertText.textColor = .labelColor
+
+        thresholdSlider = NSSlider(value: alertThreshold, minValue: 10, maxValue: 90, target: self, action: #selector(thresholdChanged))
+        thresholdSlider.controlSize = .small
+        thresholdSlider.isContinuous = true
+        thresholdSlider.isEnabled = false
+        thresholdSlider.toolTip = "Sound alert trigger threshold"
+        thresholdSlider.translatesAutoresizingMaskIntoConstraints = false
+        thresholdSlider.widthAnchor.constraint(equalToConstant: 62).isActive = true
+
+        let div2 = makeVerticalSeparator()
+
+        snapshotBtn = makeBarIconButton(symbol: "camera", tooltip: "Save Snapshot to Desktop", action: #selector(takeSnapshot))
+        fullscreenBtn = makeBarIconButton(symbol: "arrow.up.left.and.arrow.down.right", tooltip: "Toggle Fullscreen", action: #selector(toggleWindowFullscreen))
+        reconnectBtn = makeBarIconButton(symbol: "arrow.clockwise", tooltip: "Reconnect Stream (⌘R)", action: #selector(reconnectStream))
+
+        rtspBtn = NSButton(frame: .zero)
+        rtspBtn.bezelStyle = .rounded
+        rtspBtn.image = NSImage(systemSymbolName: "link", accessibilityDescription: "Copy RTSP URL")
+        rtspBtn.imagePosition = .imageLeading
+        rtspBtn.title = "RTSP"
+        rtspBtn.toolTip = "Copy local RTSP URL for VLC / IINA / OBS"
+        rtspBtn.target = self
+        rtspBtn.action = #selector(copyRtspURL)
+
+        let flexSpacer = NSView()
+        flexSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let row = NSStackView(views: [
+            muteBtn, volumeSlider, levelIndicator,
+            div1,
+            alertSwitch, alertText, thresholdSlider,
+            flexSpacer,
+            div2,
+            snapshotBtn, fullscreenBtn, reconnectBtn, rtspBtn
+        ])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(row)
+
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 12),
+            row.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -12),
+            row.centerYAnchor.constraint(equalTo: bar.centerYAnchor)
+        ])
+
+        return bar
+    }
+
+    private func makeBarIconButton(symbol: String, tooltip: String, action: Selector) -> NSButton {
+        let btn = NSButton(frame: .zero)
+        btn.bezelStyle = .rounded
+        btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
+        btn.imagePosition = .imageOnly
+        btn.toolTip = tooltip
+        btn.target = self
+        btn.action = action
+        return btn
+    }
+
+    private func makeVerticalSeparator() -> NSBox {
+        let sep = NSBox()
+        sep.boxType = .separator
+        sep.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            sep.widthAnchor.constraint(equalToConstant: 1),
+            sep.heightAnchor.constraint(equalToConstant: 18)
+        ])
+        return sep
+    }
+
+    private func buildEmptyOverlay() {
+        emptyOverlay = NSView()
+        emptyOverlay.translatesAutoresizingMaskIntoConstraints = false
+        emptyOverlay.wantsLayer = true
+        emptyOverlay.layer?.backgroundColor = NSColor(calibratedRed: 0.08, green: 0.09, blue: 0.12, alpha: 1).cgColor
+
+        let iconView = NSImageView()
+        if let sym = NSImage(systemSymbolName: "video.fill", accessibilityDescription: nil) {
+            iconView.image = sym.withSymbolConfiguration(.init(pointSize: 36, weight: .regular))
+        }
+        iconView.contentTintColor = .controlAccentColor
+
+        let heading = NSTextField(labelWithString: "Connect your Tuya Smart account")
+        heading.font = .systemFont(ofSize: 17, weight: .semibold)
+        heading.textColor = .white
+
+        let body = NSTextField(wrappingLabelWithString: "Sign in locally to stream your Babyline 8.4 directly in this app.\nCredentials stay on disk in Application Support (chmod 600).")
+        body.alignment = .center
+        body.font = .systemFont(ofSize: 13)
+        body.textColor = NSColor.white.withAlphaComponent(0.72)
+
+        let btn = NSButton(title: "Connect Tuya Smart…", target: self, action: #selector(openAccountModal))
+        btn.bezelStyle = .rounded
+        btn.controlSize = .large
+        btn.keyEquivalent = "\r"
+
+        let stack = NSStackView(views: [iconView, heading, body, btn])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        emptyOverlay.addSubview(stack)
+        stageContainer.addSubview(emptyOverlay)
+
+        NSLayoutConstraint.activate([
+            emptyOverlay.topAnchor.constraint(equalTo: stageContainer.topAnchor),
+            emptyOverlay.leadingAnchor.constraint(equalTo: stageContainer.leadingAnchor),
+            emptyOverlay.trailingAnchor.constraint(equalTo: stageContainer.trailingAnchor),
+            emptyOverlay.bottomAnchor.constraint(equalTo: stageContainer.bottomAnchor),
+            stack.centerXAnchor.constraint(equalTo: emptyOverlay.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: emptyOverlay.centerYAnchor),
+            body.widthAnchor.constraint(lessThanOrEqualToConstant: 380)
+        ])
+    }
+
+    private func buildAlertPill() {
+        alertPill = NSVisualEffectView()
+        alertPill.material = .hudWindow
+        alertPill.blendingMode = .withinWindow
+        alertPill.state = .active
+        alertPill.wantsLayer = true
+        alertPill.layer?.cornerRadius = 15
+        alertPill.layer?.masksToBounds = true
+        alertPill.layer?.borderWidth = 1
+        alertPill.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.6).cgColor
+        alertPill.translatesAutoresizingMaskIntoConstraints = false
+        alertPill.isHidden = true
+
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: "bell.badge.fill", accessibilityDescription: nil)
+        icon.contentTintColor = .systemOrange
+
+        let label = NSTextField(labelWithString: "Sound detected in nursery")
+        label.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        label.textColor = .white
+
+        let stack = NSStackView(views: [icon, label])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        alertPill.addSubview(stack)
+        stageContainer.addSubview(alertPill)
+
+        NSLayoutConstraint.activate([
+            alertPill.topAnchor.constraint(equalTo: stageContainer.topAnchor, constant: 12),
+            alertPill.centerXAnchor.constraint(equalTo: stageContainer.centerXAnchor),
+            stack.topAnchor.constraint(equalTo: alertPill.topAnchor, constant: 6),
+            stack.bottomAnchor.constraint(equalTo: alertPill.bottomAnchor, constant: -6),
+            stack.leadingAnchor.constraint(equalTo: alertPill.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: alertPill.trailingAnchor, constant: -12)
+        ])
+    }
+
+    private func buildMiniHud() {
+        miniHud = NSVisualEffectView()
+        miniHud.material = .hudWindow
+        miniHud.blendingMode = .withinWindow
+        miniHud.state = .active
+        miniHud.wantsLayer = true
+        miniHud.layer?.cornerRadius = 16
+        miniHud.layer?.masksToBounds = true
+        miniHud.translatesAutoresizingMaskIntoConstraints = false
+        miniHud.isHidden = true
+        miniHud.alphaValue = 0
+
+        miniMuteBtn = NSButton(frame: .zero)
+        miniMuteBtn.bezelStyle = .rounded
+        miniMuteBtn.image = NSImage(systemSymbolName: "speaker.wave.2.fill", accessibilityDescription: "Mute")
+        miniMuteBtn.imagePosition = .imageOnly
+        miniMuteBtn.target = self
+        miniMuteBtn.action = #selector(toggleMute)
+
+        let expandBtn = NSButton(frame: .zero)
+        expandBtn.bezelStyle = .rounded
+        expandBtn.image = NSImage(systemSymbolName: "pip.exit", accessibilityDescription: "Exit Mini Mode")
+        expandBtn.imagePosition = .imageLeading
+        expandBtn.title = "Expand"
+        expandBtn.target = self
+        expandBtn.action = #selector(exitMiniMode)
+
+        let stack = NSStackView(views: [miniMuteBtn, expandBtn])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        miniHud.addSubview(stack)
+        stageContainer.addSubview(miniHud)
+
+        NSLayoutConstraint.activate([
+            miniHud.bottomAnchor.constraint(equalTo: stageContainer.bottomAnchor, constant: 10 * -1),
+            miniHud.centerXAnchor.constraint(equalTo: stageContainer.centerXAnchor),
+            stack.topAnchor.constraint(equalTo: miniHud.topAnchor, constant: 5),
+            stack.bottomAnchor.constraint(equalTo: miniHud.bottomAnchor, constant: -5),
+            stack.leadingAnchor.constraint(equalTo: miniHud.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: miniHud.trailingAnchor, constant: -8)
+        ])
+    }
+
+    // MARK: - NSToolbarDelegate
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        var ids: [NSToolbarItem.Identifier] = [.statusCluster, .flexibleSpace]
+        if manager.state.cameras.count > 1 {
+            ids.append(.cameraPicker)
+        }
+        ids.append(contentsOf: [.qualitySegment, .miniMode, .floatOnTop, .account])
+        return ids
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.statusCluster, .flexibleSpace, .cameraPicker, .qualitySegment, .miniMode, .floatOnTop, .account]
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        switch itemIdentifier {
+        case .statusCluster:
+            let stack = NSStackView(views: [statusDot, titleLabel, statusLabel])
+            stack.orientation = .horizontal
+            stack.alignment = .centerY
+            stack.spacing = 7
+            item.view = stack
+            item.label = "Status"
+        case .cameraPicker:
+            item.view = cameraPopup
+            item.label = "Camera"
+        case .qualitySegment:
+            item.view = qualityControl
+            item.label = "Quality"
+        case .miniMode:
+            item.view = miniBtn
+            item.label = "Mini"
+        case .floatOnTop:
+            item.view = floatBtn
+            item.label = "Float"
+        case .account:
+            item.view = accountBtn
+            item.label = "Account"
+        default:
+            return nil
+        }
+        return item
+    }
+
+    // MARK: - Menu Bar (NSStatusItem) & Main Menu
+
+    private func setupStatusBar() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        statusHeaderItem = NSMenuItem(title: "Babyline 8.4 — Starting…", action: nil, keyEquivalent: "")
+        statusHeaderItem.isEnabled = false
+        menu.addItem(statusHeaderItem)
+        menu.addItem(.separator())
+
+        toggleWindowItem = NSMenuItem(title: "Hide Monitor", action: #selector(toggleWindowVisibility), keyEquivalent: "0")
+        toggleWindowItem.target = self
+        menu.addItem(toggleWindowItem)
+
+        floatOnTopItem = NSMenuItem(title: "Float on Top", action: #selector(toggleFloatOnTop), keyEquivalent: "t")
+        floatOnTopItem.target = self
+        menu.addItem(floatOnTopItem)
+
+        miniModeItem = NSMenuItem(title: "Mini Mode", action: #selector(toggleMiniMode), keyEquivalent: "m")
+        miniModeItem.keyEquivalentModifierMask = [.command, .shift]
+        miniModeItem.target = self
+        menu.addItem(miniModeItem)
+        menu.addItem(.separator())
+
+        muteItem = NSMenuItem(title: "Mute Audio", action: #selector(toggleMute), keyEquivalent: "a")
+        muteItem.keyEquivalentModifierMask = [.command, .shift]
+        muteItem.target = self
+        menu.addItem(muteItem)
+
+        hdItem = NSMenuItem(title: "Quality: HD (1080p)", action: #selector(selectHD), keyEquivalent: "")
+        hdItem.target = self
+        menu.addItem(hdItem)
+
+        sdItem = NSMenuItem(title: "Quality: SD", action: #selector(selectSD), keyEquivalent: "")
+        sdItem.target = self
+        menu.addItem(sdItem)
+
+        let reconnectItem = NSMenuItem(title: "Reconnect Stream", action: #selector(reconnectStream), keyEquivalent: "r")
+        reconnectItem.target = self
+        menu.addItem(reconnectItem)
+        menu.addItem(.separator())
+
+        let accountItem = NSMenuItem(title: "Tuya Account…", action: #selector(openAccountModal), keyEquivalent: ",")
+        accountItem.target = self
+        menu.addItem(accountItem)
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "Quit Babyline Monitor", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+        updateMenuBarUI()
+    }
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        let accountMenu = appMenu.addItem(withTitle: "Tuya Account…", action: #selector(openAccountModal), keyEquivalent: ",")
+        accountMenu.target = self
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Hide Babyline Monitor", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        let quit = appMenu.addItem(withTitle: "Quit Babyline Monitor", action: #selector(quitApp), keyEquivalent: "q")
+        quit.target = self
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        let winMenuItem = NSMenuItem()
+        let winMenu = NSMenu(title: "Window")
+        winMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        winMenu.addItem(withTitle: "Close Window (Keep in Menu Bar)", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        winMenu.addItem(.separator())
+        let floatMenu = winMenu.addItem(withTitle: "Float on Top", action: #selector(toggleFloatOnTop), keyEquivalent: "t")
+        floatMenu.target = self
+        let miniMenu = winMenu.addItem(withTitle: "Mini Mode", action: #selector(toggleMiniMode), keyEquivalent: "M")
+        miniMenu.target = self
+        let muteMenu = winMenu.addItem(withTitle: "Mute / Unmute", action: #selector(toggleMute), keyEquivalent: "A")
+        muteMenu.target = self
+        let reconnectMenu = winMenu.addItem(withTitle: "Reconnect Stream", action: #selector(reconnectStream), keyEquivalent: "r")
+        reconnectMenu.target = self
+        winMenuItem.submenu = winMenu
+        mainMenu.addItem(winMenuItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    // MARK: - UI Synchronization
+
+    private func syncCameraUI(reloadStream: Bool) {
+        let cameras = manager.state.cameras
+        let configured = !cameras.isEmpty
+
+        cameraPopup.removeAllItems()
+        for cam in cameras {
+            cameraPopup.addItem(withTitle: cam.name)
+        }
+        if configured {
+            cameraPopup.selectItem(at: min(activeCameraIndex, cameras.count - 1))
+        }
+
+        let name = activeCamera?.name ?? "Babyline 8.4"
+        titleLabel.stringValue = name
+        window.title = name
+
+        emptyOverlay.isHidden = configured
+        qualityControl.isEnabled = configured
+        miniBtn.isEnabled = configured
+        muteBtn.isEnabled = configured
+        volumeSlider.isEnabled = configured
+        snapshotBtn.isEnabled = configured
+        fullscreenBtn.isEnabled = configured
+        reconnectBtn.isEnabled = configured
+        rtspBtn.isEnabled = configured
+
+        if reloadStream {
+            if playerLoaded {
+                let src = activeStreamName ?? ""
+                let escaped = src.replacingOccurrences(of: "'", with: "\\'")
+                webView.evaluateJavaScript("window.playerApi?.loadStream('\(escaped)')", completionHandler: nil)
+            } else {
+                webView.load(URLRequest(url: manager.playerURL(streamName: activeStreamName)))
+            }
+        }
+        updateControlsAppearance()
+        updateMenuBarUI()
+    }
+
+    private func setStatus(kind: String, text: String) {
+        statusKind = kind
+        statusText = kind == "live" ? "\(text) · \(quality.uppercased())" : text
+        statusLabel.stringValue = statusText
+
+        let dotColor: NSColor
+        switch kind {
+        case "live": dotColor = .systemGreen
+        case "connecting": dotColor = .systemOrange
+        case "error": dotColor = .systemRed
+        default: dotColor = .secondaryLabelColor
+        }
+        statusDot.layer?.backgroundColor = dotColor.cgColor
+        updateMenuBarUI()
+    }
+
+    private func updateControlsAppearance() {
+        qualityControl.selectedSegment = quality == "sd" ? 1 : 0
+
+        floatBtn.image = NSImage(systemSymbolName: alwaysOnTop ? "pin.fill" : "pin", accessibilityDescription: "Float on Top")
+        floatBtn.title = alwaysOnTop ? "Pinned" : "Float"
+        floatBtn.contentTintColor = alwaysOnTop ? .controlAccentColor : nil
+
+        miniBtn.contentTintColor = miniMode ? .controlAccentColor : nil
+
+        let muteSymbol = muted ? "speaker.slash.fill" : "speaker.wave.2.fill"
+        muteBtn.image = NSImage(systemSymbolName: muteSymbol, accessibilityDescription: muted ? "Unmute" : "Mute")
+        muteBtn.title = muted ? "Muted" : "Mute"
+        muteBtn.contentTintColor = muted ? .systemRed : nil
+
+        miniMuteBtn.image = NSImage(systemSymbolName: muteSymbol, accessibilityDescription: muted ? "Unmute" : "Mute")
+        miniMuteBtn.contentTintColor = muted ? .systemRed : nil
+    }
+
+    private func updateMenuBarUI() {
+        if let button = statusItem?.button {
+            let symbol: String
+            if soundAlertActive {
+                symbol = "bell.badge.fill"
+            } else if muted && !manager.state.cameras.isEmpty {
+                symbol = "video.slash.fill"
+            } else {
+                symbol = "video.fill"
+            }
+            if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "Babyline Monitor") {
+                let styled = img.withSymbolConfiguration(.init(pointSize: 14, weight: .medium)) ?? img
+                if soundAlertActive {
+                    styled.isTemplate = false
+                    button.contentTintColor = .systemOrange
+                } else {
+                    styled.isTemplate = true
+                    button.contentTintColor = nil
+                }
+                button.image = styled
+            }
+            button.toolTip = "\(activeCamera?.name ?? "Babyline 8.4") — \(statusText)"
+        }
+
+        let configured = !manager.state.cameras.isEmpty
+        statusHeaderItem?.title = "\(activeCamera?.name ?? "Babyline 8.4") — \(statusText)"
+        toggleWindowItem?.title = window?.isVisible == true ? "Hide Monitor" : "Show Monitor"
+        floatOnTopItem?.state = alwaysOnTop ? .on : .off
+        miniModeItem?.state = miniMode ? .on : .off
+        muteItem?.title = muted ? "Unmute Audio" : "Mute Audio"
+        muteItem?.isEnabled = configured
+        hdItem?.state = quality == "hd" ? .on : .off
+        sdItem?.state = quality == "sd" ? .on : .off
+        hdItem?.isEnabled = configured
+        sdItem?.isEnabled = configured
+    }
+
+    // MARK: - Window Delegate & Sizing
+
+    func windowDidResize(_ notification: Notification) {
+        saveNormalFrameIfAppropriate()
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        saveNormalFrameIfAppropriate()
+    }
+
+    private func saveNormalFrameIfAppropriate() {
+        guard !miniMode, let window else { return }
+        let f = window.frame
+        if f.width >= normalMinSize.width && f.height >= normalMinSize.height {
+            UserDefaults.standard.set(NSStringFromRect(f), forKey: "BabylineNormalFrame")
+        }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if isQuitting { return true }
+        window.orderOut(nil)
+        updateMenuBarUI()
+        return false
+    }
+
+    private func showMainWindow() {
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        updateMenuBarUI()
+    }
+
+    // MARK: - Actions
+
+    @objc private func cameraSelectionChanged() {
+        let idx = cameraPopup.indexOfSelectedItem
+        guard idx >= 0 && idx < manager.state.cameras.count else { return }
+        activeCameraIndex = idx
+        syncCameraUI(reloadStream: true)
+    }
+
+    @objc private func qualitySegmentChanged() {
+        let next = qualityControl.selectedSegment == 1 ? "sd" : "hd"
+        guard next != quality else { return }
+        quality = next
+        syncCameraUI(reloadStream: true)
+    }
+
+    @objc private func selectHD() {
+        guard quality != "hd" else { return }
+        quality = "hd"
+        syncCameraUI(reloadStream: true)
+    }
+
+    @objc private func selectSD() {
+        guard quality != "sd" else { return }
+        quality = "sd"
+        syncCameraUI(reloadStream: true)
+    }
+
+    @objc private func toggleWindowVisibility() {
+        if window.isVisible {
+            window.orderOut(nil)
+            updateMenuBarUI()
+        } else {
+            showMainWindow()
+        }
+    }
+
+    private func applyAlwaysOnTop(_ enabled: Bool) {
+        alwaysOnTop = enabled
+        window.level = enabled ? .floating : .normal
+        window.collectionBehavior = enabled ? [.canJoinAllSpaces, .fullScreenAuxiliary] : []
+        updateControlsAppearance()
+        updateMenuBarUI()
+    }
+
+    @objc private func toggleFloatOnTop() {
+        applyAlwaysOnTop(!alwaysOnTop)
+    }
+
+    private func setMiniMode(_ enabled: Bool) {
+        guard miniMode != enabled else { return }
+        miniMode = enabled
+
+        if enabled {
+            if window.frame.width >= normalMinSize.width && window.frame.height >= normalMinSize.height {
+                normalWindowFrame = window.frame
+                UserDefaults.standard.set(NSStringFromRect(window.frame), forKey: "BabylineNormalFrame")
+            }
+            // Detach bottom bar completely so its horizontal Auto Layout constraints cannot clamp Mini width
+            NSLayoutConstraint.deactivate(normalLayoutConstraints)
+            bottomBar.removeFromSuperview()
+            bottomDivider.removeFromSuperview()
+            NSLayoutConstraint.activate(miniLayoutConstraints)
+
+            window.toolbar?.isVisible = false
+            window.titlebarAppearsTransparent = true
+            window.styleMask.insert(.fullSizeContentView)
+            miniHud.isHidden = false
+            miniHud.alphaValue = 0
+
+            window.minSize = miniMinSize
+            window.contentAspectRatio = NSSize(width: 16, height: 9)
+            let targetSize = defaultMiniSize
+            if let screen = window.screen ?? NSScreen.main {
+                let vf = screen.visibleFrame
+                let origin = NSPoint(x: vf.maxX - targetSize.width - 18, y: vf.maxY - targetSize.height - 18)
+                window.setFrame(NSRect(origin: origin, size: targetSize), display: true, animate: true)
+            } else {
+                window.setContentSize(targetSize)
+            }
+            applyAlwaysOnTop(true)
+        } else {
+            window.resizeIncrements = NSSize(width: 1, height: 1)
+            window.minSize = normalMinSize
+            window.styleMask.remove(.fullSizeContentView)
+            window.titlebarAppearsTransparent = false
+            window.toolbar?.isVisible = true
+
+            NSLayoutConstraint.deactivate(miniLayoutConstraints)
+            rootView.addSubview(bottomDivider)
+            rootView.addSubview(bottomBar)
+            NSLayoutConstraint.activate(normalLayoutConstraints)
+            miniHud.isHidden = true
+
+            let target: NSRect
+            if let prev = normalWindowFrame, prev.width >= normalMinSize.width && prev.height >= normalMinSize.height {
+                target = prev
+            } else {
+                let vf = (window.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 100, y: 100, width: 1200, height: 800)
+                target = NSRect(
+                    x: vf.midX - defaultNormalSize.width / 2,
+                    y: vf.midY - defaultNormalSize.height / 2,
+                    width: defaultNormalSize.width,
+                    height: defaultNormalSize.height
+                )
+            }
+            window.setFrame(target, display: true, animate: true)
+        }
+
+        webView.evaluateJavaScript("window.playerApi?.setMini(\(enabled ? "true" : "false"))", completionHandler: nil)
+        updateControlsAppearance()
+        updateMenuBarUI()
+    }
+
+    @objc private func toggleMiniMode() {
+        showMainWindow()
+        setMiniMode(!miniMode)
+    }
+
+    @objc private func exitMiniMode() {
+        setMiniMode(false)
+    }
+
+    @objc private func toggleMute() {
+        muted.toggle()
+        webView.evaluateJavaScript("window.playerApi?.setMuted(\(muted ? "true" : "false"))", completionHandler: nil)
+        updateControlsAppearance()
+        updateMenuBarUI()
+    }
+
+    @objc private func volumeChanged() {
+        let val = Int(volumeSlider.doubleValue.rounded())
+        muted = (val == 0)
+        webView.evaluateJavaScript("window.playerApi?.setVolume(\(val))", completionHandler: nil)
+        updateControlsAppearance()
+        updateMenuBarUI()
+    }
+
+    @objc private func alertSwitchChanged() {
+        soundAlertEnabled = (alertSwitch.state == .on)
+        thresholdSlider.isEnabled = soundAlertEnabled
+        if !soundAlertEnabled {
+            loudSince = nil
+            setSoundAlertActive(false)
+        }
+    }
+
+    @objc private func thresholdChanged() {
+        alertThreshold = thresholdSlider.doubleValue
+        levelIndicator.warningValue = alertThreshold
+    }
+
+    @objc private func takeSnapshot() {
+        webView.evaluateJavaScript("window.playerApi?.takeSnapshot()", completionHandler: nil)
+    }
+
+    @objc private func toggleWindowFullscreen() {
+        if miniMode { setMiniMode(false) }
+        window.toggleFullScreen(nil)
+    }
+
+    @objc private func reconnectStream() {
+        webView.evaluateJavaScript("window.playerApi?.reconnect()", completionHandler: nil)
+    }
+
+    @objc private func copyRtspURL() {
+        let url = activeRtspURL
+        guard !url.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url, forType: .string)
+
+        rtspBtn.title = "Copied"
+        rtspBtn.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "Copied")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+            self?.rtspBtn.title = "RTSP"
+            self?.rtspBtn.image = NSImage(systemSymbolName: "link", accessibilityDescription: "Copy RTSP URL")
+        }
+    }
+
+    @objc private func openAccountModal() {
+        showMainWindow()
+        if miniMode { setMiniMode(false) }
+        connectSheet?.present(on: window)
+    }
+
+    @objc private func quitApp() {
+        isQuitting = true
+        NSApp.terminate(nil)
+    }
+
+    // MARK: - Sound Alert Evaluation
+
+    private func handleAudioLevel(_ level: Double) {
+        levelIndicator.doubleValue = level
+        guard soundAlertEnabled else { return }
+
+        let now = Date()
+        if level >= alertThreshold {
+            if loudSince == nil { loudSince = now }
+            if let since = loudSince, now.timeIntervalSince(since) >= 1.2 {
+                setSoundAlertActive(true)
+                if now.timeIntervalSince(lastNotificationAt) >= 20 {
+                    lastNotificationAt = now
+                    postNotification(title: activeCamera?.name ?? "Babyline 8.4", body: "Sound detected in nursery")
+                }
+            }
+        } else {
+            loudSince = nil
+            setSoundAlertActive(false)
+        }
+    }
+
+    private func setSoundAlertActive(_ active: Bool) {
+        guard soundAlertActive != active else { return }
+        soundAlertActive = active
+        alertPill.isHidden = !active
+        stageContainer.layer?.borderWidth = active ? 3 : 0
+        stageContainer.layer?.borderColor = active ? NSColor.systemOrange.cgColor : nil
+        updateMenuBarUI()
+    }
+
+    // MARK: - WebKit Message Bridge
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "nativeApp",
+              let body = message.body as? [String: Any],
+              let type = body["type"] as? String else {
+            return
+        }
+
+        switch type {
+        case "playerReady":
+            playerLoaded = true
+            let vol = Int(volumeSlider.doubleValue.rounded())
+            webView.evaluateJavaScript("window.playerApi?.setVolume(\(vol))", completionHandler: nil)
+
+        case "status":
+            let kind = (body["kind"] as? String) ?? "idle"
+            let text = (body["text"] as? String) ?? ""
+            setStatus(kind: kind, text: text)
+
+        case "audioState":
+            if let m = body["muted"] as? Bool { muted = m }
+            if let v = body["volume"] as? Int { volumeSlider.doubleValue = Double(v) }
+            updateControlsAppearance()
+            updateMenuBarUI()
+
+        case "audioLevel":
+            if let lvl = body["level"] as? Double {
+                handleAudioLevel(lvl)
+            } else if let lvlInt = body["level"] as? Int {
+                handleAudioLevel(Double(lvlInt))
+            }
+
+        case "startWindowDrag":
+            if let event = NSApp.currentEvent {
+                window.performDrag(with: event)
+            }
+
+        case "log":
+            let lvl = (body["level"] as? String) ?? "info"
+            let txt = (body["text"] as? String) ?? ""
+            NSLog("[Player/%@] %@", lvl, txt)
+
+        case "snapshot":
+            if let filename = body["filename"] as? String, let dataUrl = body["dataUrl"] as? String {
+                saveSnapshot(filename: filename, dataUrl: dataUrl)
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func saveSnapshot(filename: String, dataUrl: String) {
+        guard let comma = dataUrl.firstIndex(of: ",") else { return }
+        let b64 = String(dataUrl[dataUrl.index(after: comma)...])
+        guard let data = Data(base64Encoded: b64) else { return }
+        let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser
+        let safeName = (filename as NSString).lastPathComponent
+        let dest = desktop.appendingPathComponent(safeName)
+        do {
+            try data.write(to: dest)
+            snapshotBtn.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "Saved")
+            snapshotBtn.contentTintColor = .systemGreen
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                self?.snapshotBtn.image = NSImage(systemSymbolName: "camera", accessibilityDescription: "Save Snapshot")
+                self?.snapshotBtn.contentTintColor = nil
+            }
+            postNotification(title: "Snapshot Saved", body: "Saved to Desktop/\(safeName)")
+        } catch {
+            NSLog("Snapshot save error: %@", error.localizedDescription)
+        }
+    }
+
+    // MARK: - Notifications & WKUIDelegate
+
+    private func requestNotificationPermission() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    private func postNotification(title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void
+    ) {
+        decisionHandler(.grant)
+    }
+}
+
+@main
+enum BabylineMonitorMain {
+    @MainActor
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+}
