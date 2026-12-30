@@ -38,6 +38,170 @@ private final class HoverTrackingView: NSView {
     }
 }
 
+/// Combined live level meter + draggable threshold slider on a single native-styled macOS track.
+private final class ThresholdMeterSlider: NSControl {
+    var minValue: Double = 10
+    var maxValue: Double = 90
+    var threshold: Double = 45 {
+        didSet {
+            threshold = min(maxValue, max(minValue, threshold))
+            needsDisplay = true
+        }
+    }
+    var liveLevel: Double = 0 {
+        didSet {
+            let clamped = min(100, max(0, liveLevel))
+            if clamped != oldValue {
+                liveLevel = clamped
+                needsDisplay = true
+            }
+        }
+    }
+    var isAlertEnabled: Bool = false {
+        didSet { needsDisplay = true }
+    }
+    var onThresholdChanged: ((Double) -> Void)?
+
+    private var isDragging = false
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: 22)
+    }
+
+    override var isFlipped: Bool { true }
+
+    private var trackRect: NSRect {
+        let knobRadius: CGFloat = 7.5
+        let h: CGFloat = 7
+        return NSRect(
+            x: knobRadius,
+            y: (bounds.height - h) / 2,
+            width: max(1, bounds.width - knobRadius * 2),
+            height: h
+        )
+    }
+
+    private func xForPercent(_ pct: Double) -> CGFloat {
+        let tr = trackRect
+        let clamped = min(100, max(0, pct)) / 100.0
+        return tr.minX + tr.width * CGFloat(clamped)
+    }
+
+    private func percentForX(_ x: CGFloat) -> Double {
+        let tr = trackRect
+        let ratio = (x - tr.minX) / max(1, tr.width)
+        return min(maxValue, max(minValue, Double(ratio) * 100.0))
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let tr = trackRect
+        let radius = tr.height / 2
+
+        // 1. Track well background
+        let wellPath = NSBezierPath(roundedRect: tr, xRadius: radius, yRadius: radius)
+        NSColor.quaternaryLabelColor.setFill()
+        wellPath.fill()
+
+        // 2. Subtle trigger-zone tint to the right of threshold when enabled
+        let threshX = xForPercent(threshold)
+        if isAlertEnabled {
+            NSGraphicsContext.saveGraphicsState()
+            wellPath.addClip()
+            let zoneRect = NSRect(x: threshX, y: tr.minY, width: tr.maxX - threshX, height: tr.height)
+            NSColor.systemOrange.withAlphaComponent(0.16).setFill()
+            zoneRect.fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+
+        // 3. Live activity bar clipped cleanly inside track pill
+        if liveLevel > 0.5 {
+            NSGraphicsContext.saveGraphicsState()
+            wellPath.addClip()
+            let levelW = max(radius * 2, xForPercent(liveLevel) - tr.minX)
+            let levelRect = NSRect(x: tr.minX, y: tr.minY, width: levelW, height: tr.height)
+            let isHot = isAlertEnabled && liveLevel >= threshold
+            let barColor = isHot ? NSColor.systemOrange : NSColor.systemGreen
+            barColor.withAlphaComponent(isAlertEnabled ? 0.92 : 0.65).setFill()
+            NSBezierPath(roundedRect: levelRect, xRadius: radius, yRadius: radius).fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+
+        // 4. Crisp native macOS draggable threshold thumb knob
+        let knobSize: CGFloat = 15
+        let knobRect = NSRect(
+            x: threshX - knobSize / 2,
+            y: tr.midY - knobSize / 2,
+            width: knobSize,
+            height: knobSize
+        )
+        let knobPath = NSBezierPath(ovalIn: knobRect)
+
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowOffset = NSSize(width: 0, height: -1)
+        shadow.shadowBlurRadius = 2.5
+        shadow.shadowColor = NSColor.black.withAlphaComponent(isAlertEnabled ? 0.35 : 0.18)
+        shadow.set()
+
+        let fillColor: NSColor
+        if !isAlertEnabled {
+            fillColor = NSColor.white.withAlphaComponent(0.55)
+        } else if isDragging {
+            fillColor = NSColor(calibratedWhite: 0.93, alpha: 1)
+        } else {
+            fillColor = NSColor.white
+        }
+        fillColor.setFill()
+        knobPath.fill()
+        NSGraphicsContext.restoreGraphicsState()
+
+        NSColor.black.withAlphaComponent(isAlertEnabled ? 0.22 : 0.12).setStroke()
+        knobPath.lineWidth = 0.75
+        knobPath.stroke()
+
+        // Tiny center accent dot inside thumb when active so it reads unmistakably as the trigger point
+        if isAlertEnabled {
+            let dotSize: CGFloat = 4
+            let dotRect = NSRect(
+                x: knobRect.midX - dotSize / 2,
+                y: knobRect.midY - dotSize / 2,
+                width: dotSize,
+                height: dotSize
+            )
+            let dotColor = liveLevel >= threshold ? NSColor.systemOrange : NSColor.controlAccentColor
+            dotColor.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isAlertEnabled else { return }
+        isDragging = true
+        updateFromEvent(event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isAlertEnabled, isDragging else { return }
+        updateFromEvent(event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isDragging else { return }
+        isDragging = false
+        needsDisplay = true
+    }
+
+    private func updateFromEvent(_ event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let next = percentForX(pt.x).rounded()
+        if next != threshold {
+            threshold = next
+            onThresholdChanged?(threshold)
+        }
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UNUserNotificationCenterDelegate {
     private let manager = Go2RtcManager()
@@ -77,11 +241,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var alertsBtn: NSButton!
     private var alertsPopover: NSPopover!
     private var soundAlertSwitch: NSSwitch!
-    private var soundThresholdSlider: NSSlider!
-    private var popoverAudioMeter: NSLevelIndicator!
+    private var soundMeterSlider: ThresholdMeterSlider!
+    private var soundThresholdValueLabel: NSTextField!
     private var motionAlertSwitch: NSSwitch!
-    private var motionThresholdSlider: NSSlider!
-    private var popoverMotionMeter: NSLevelIndicator!
+    private var motionMeterSlider: ThresholdMeterSlider!
+    private var motionThresholdValueLabel: NSTextField!
     private var chimeSwitch: NSSwitch!
     private var snapshotBtn: NSButton!
     private var fullscreenBtn: NSButton!
@@ -471,13 +635,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func buildAlertsPopover() {
         let vc = NSViewController()
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 296, height: 224))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 292, height: 184))
         root.translatesAutoresizingMaskIntoConstraints = false
 
         let header = NSTextField(labelWithString: "Nursery Alerts")
         header.font = .systemFont(ofSize: 13.5, weight: .semibold)
 
-        // Sound Alert section
+        // Sound Alert section: switch + single combined live bar & threshold slider
         soundAlertSwitch = NSSwitch()
         soundAlertSwitch.controlSize = .small
         soundAlertSwitch.state = soundAlertEnabled ? .on : .off
@@ -486,37 +650,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
         let soundTitle = NSTextField(labelWithString: "Sound Alert")
         soundTitle.font = .systemFont(ofSize: 12.5, weight: .medium)
+        soundThresholdValueLabel = NSTextField(labelWithString: "\(Int(soundThreshold))%")
+        soundThresholdValueLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        soundThresholdValueLabel.textColor = .secondaryLabelColor
         let soundSpacer = NSView()
         soundSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let soundHeaderRow = NSStackView(views: [soundTitle, soundSpacer, soundAlertSwitch])
+        let soundHeaderRow = NSStackView(views: [soundTitle, soundSpacer, soundThresholdValueLabel, soundAlertSwitch])
         soundHeaderRow.orientation = .horizontal
         soundHeaderRow.alignment = .centerY
+        soundHeaderRow.spacing = 8
 
-        popoverAudioMeter = NSLevelIndicator()
-        popoverAudioMeter.levelIndicatorStyle = .continuousCapacity
-        popoverAudioMeter.minValue = 0
-        popoverAudioMeter.maxValue = 100
-        popoverAudioMeter.warningValue = soundThreshold
-        popoverAudioMeter.criticalValue = 88
-        popoverAudioMeter.translatesAutoresizingMaskIntoConstraints = false
-        popoverAudioMeter.heightAnchor.constraint(equalToConstant: 10).isActive = true
-
-        soundThresholdSlider = NSSlider(value: soundThreshold, minValue: 10, maxValue: 90, target: self, action: #selector(soundThresholdChanged))
-        soundThresholdSlider.controlSize = .small
-        soundThresholdSlider.isContinuous = true
-        soundThresholdSlider.isEnabled = soundAlertEnabled
-        let soundTrigLabel = NSTextField(labelWithString: "Trigger")
-        soundTrigLabel.font = .systemFont(ofSize: 11)
-        soundTrigLabel.textColor = .secondaryLabelColor
-        let soundSliderRow = NSStackView(views: [soundTrigLabel, soundThresholdSlider])
-        soundSliderRow.orientation = .horizontal
-        soundSliderRow.alignment = .centerY
-        soundSliderRow.spacing = 8
+        soundMeterSlider = ThresholdMeterSlider()
+        soundMeterSlider.minValue = 10
+        soundMeterSlider.maxValue = 90
+        soundMeterSlider.threshold = soundThreshold
+        soundMeterSlider.isAlertEnabled = soundAlertEnabled
+        soundMeterSlider.toolTip = "Drag knob to set Sound Alert trigger threshold"
+        soundMeterSlider.onThresholdChanged = { [weak self] value in
+            guard let self else { return }
+            self.soundThreshold = value
+            self.levelIndicator.warningValue = value
+            self.soundThresholdValueLabel.stringValue = "\(Int(value))%"
+            self.saveAlertPreferences()
+        }
 
         let sep1 = NSBox()
         sep1.boxType = .separator
 
-        // Movement Alert section
+        // Movement Alert section: switch + single combined live bar & threshold slider
         motionAlertSwitch = NSSwitch()
         motionAlertSwitch.controlSize = .small
         motionAlertSwitch.state = motionAlertEnabled ? .on : .off
@@ -525,32 +686,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
         let motionTitle = NSTextField(labelWithString: "Movement Alert")
         motionTitle.font = .systemFont(ofSize: 12.5, weight: .medium)
+        motionThresholdValueLabel = NSTextField(labelWithString: "\(Int(motionThreshold))%")
+        motionThresholdValueLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        motionThresholdValueLabel.textColor = .secondaryLabelColor
         let motionSpacer = NSView()
         motionSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let motionHeaderRow = NSStackView(views: [motionTitle, motionSpacer, motionAlertSwitch])
+        let motionHeaderRow = NSStackView(views: [motionTitle, motionSpacer, motionThresholdValueLabel, motionAlertSwitch])
         motionHeaderRow.orientation = .horizontal
         motionHeaderRow.alignment = .centerY
+        motionHeaderRow.spacing = 8
 
-        popoverMotionMeter = NSLevelIndicator()
-        popoverMotionMeter.levelIndicatorStyle = .continuousCapacity
-        popoverMotionMeter.minValue = 0
-        popoverMotionMeter.maxValue = 100
-        popoverMotionMeter.warningValue = motionThreshold
-        popoverMotionMeter.criticalValue = 85
-        popoverMotionMeter.translatesAutoresizingMaskIntoConstraints = false
-        popoverMotionMeter.heightAnchor.constraint(equalToConstant: 10).isActive = true
-
-        motionThresholdSlider = NSSlider(value: motionThreshold, minValue: 10, maxValue: 85, target: self, action: #selector(motionThresholdChanged))
-        motionThresholdSlider.controlSize = .small
-        motionThresholdSlider.isContinuous = true
-        motionThresholdSlider.isEnabled = motionAlertEnabled
-        let motionTrigLabel = NSTextField(labelWithString: "Trigger")
-        motionTrigLabel.font = .systemFont(ofSize: 11)
-        motionTrigLabel.textColor = .secondaryLabelColor
-        let motionSliderRow = NSStackView(views: [motionTrigLabel, motionThresholdSlider])
-        motionSliderRow.orientation = .horizontal
-        motionSliderRow.alignment = .centerY
-        motionSliderRow.spacing = 8
+        motionMeterSlider = ThresholdMeterSlider()
+        motionMeterSlider.minValue = 10
+        motionMeterSlider.maxValue = 85
+        motionMeterSlider.threshold = motionThreshold
+        motionMeterSlider.isAlertEnabled = motionAlertEnabled
+        motionMeterSlider.toolTip = "Drag knob to set Movement Alert trigger threshold"
+        motionMeterSlider.onThresholdChanged = { [weak self] value in
+            guard let self else { return }
+            self.motionThreshold = value
+            self.motionThresholdValueLabel.stringValue = "\(Int(value))%"
+            self.saveAlertPreferences()
+        }
 
         let sep2 = NSBox()
         sep2.boxType = .separator
@@ -573,9 +730,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
         let stack = NSStackView(views: [
             header,
-            soundHeaderRow, popoverAudioMeter, soundSliderRow,
+            soundHeaderRow, soundMeterSlider,
             sep1,
-            motionHeaderRow, popoverMotionMeter, motionSliderRow,
+            motionHeaderRow, motionMeterSlider,
             sep2,
             chimeRow
         ])
@@ -586,18 +743,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         root.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            root.widthAnchor.constraint(equalToConstant: 296),
+            root.widthAnchor.constraint(equalToConstant: 292),
             stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
             stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
             soundHeaderRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            popoverAudioMeter.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            soundSliderRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            soundMeterSlider.widthAnchor.constraint(equalTo: stack.widthAnchor),
             sep1.widthAnchor.constraint(equalTo: stack.widthAnchor),
             motionHeaderRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            popoverMotionMeter.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            motionSliderRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            motionMeterSlider.widthAnchor.constraint(equalTo: stack.widthAnchor),
             sep2.widthAnchor.constraint(equalTo: stack.widthAnchor),
             chimeRow.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
@@ -1271,7 +1426,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private func setSoundAlertEnabled(_ enabled: Bool) {
         soundAlertEnabled = enabled
         soundAlertSwitch?.state = enabled ? .on : .off
-        soundThresholdSlider?.isEnabled = enabled
+        soundMeterSlider?.isAlertEnabled = enabled
         if enabled {
             requestNotificationPermission()
             webView.evaluateJavaScript("window.playerApi?.resumeAudio()", completionHandler: nil)
@@ -1289,7 +1444,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private func setMotionAlertEnabled(_ enabled: Bool) {
         motionAlertEnabled = enabled
         motionAlertSwitch?.state = enabled ? .on : .off
-        motionThresholdSlider?.isEnabled = enabled
+        motionMeterSlider?.isAlertEnabled = enabled
         if enabled {
             requestNotificationPermission()
         } else {
@@ -1317,19 +1472,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     @objc private func toggleMotionAlertFromMenu() {
         setMotionAlertEnabled(!motionAlertEnabled)
-    }
-
-    @objc private func soundThresholdChanged() {
-        soundThreshold = soundThresholdSlider.doubleValue
-        levelIndicator.warningValue = soundThreshold
-        popoverAudioMeter.warningValue = soundThreshold
-        saveAlertPreferences()
-    }
-
-    @objc private func motionThresholdChanged() {
-        motionThreshold = motionThresholdSlider.doubleValue
-        popoverMotionMeter.warningValue = motionThreshold
-        saveAlertPreferences()
     }
 
     @objc private func chimeSwitchChanged() {
@@ -1379,7 +1521,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func handleAudioLevel(_ level: Double) {
         levelIndicator.doubleValue = level
-        popoverAudioMeter?.doubleValue = level
+        soundMeterSlider?.liveLevel = level
         guard soundAlertEnabled else { return }
 
         let now = Date()
@@ -1406,7 +1548,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     private func handleMotionLevel(_ level: Double) {
-        popoverMotionMeter?.doubleValue = level
+        motionMeterSlider?.liveLevel = level
         guard motionAlertEnabled else { return }
 
         let now = Date()
