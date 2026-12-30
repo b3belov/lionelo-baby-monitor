@@ -614,6 +614,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private var ptzMotionSuppressUntil: Date = .distantPast
     private var activeArrowKeyCode: UInt16?
     private var keyEventMonitor: Any?
+    private var sigtermSource: DispatchSourceSignal?
 
     private var statusKind = "idle"
     private var statusText = "Starting…"
@@ -642,11 +643,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     // MARK: - Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        ProcessInfo.processInfo.disableAutomaticTermination("Babyline Monitor stays active in the Menu Bar")
+        ProcessInfo.processInfo.disableSuddenTermination()
         UNUserNotificationCenter.current().delegate = self
         loadSavedAlertPreferences()
         let launchHidden = startInMenuBarOnly && !manager.state.cameras.isEmpty
         isInTaskbarMode = launchHidden
         NSApp.setActivationPolicy(launchHidden ? .accessory : .regular)
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(systemWillPowerOff),
+            name: NSWorkspace.willPowerOffNotification,
+            object: nil
+        )
+        signal(SIGTERM, SIG_IGN)
+        let sigSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        sigSrc.setEventHandler { [weak self] in
+            self?.quitApp()
+        }
+        sigSrc.resume()
+        sigtermSource = sigSrc
 
         ptzController.onStatusChange = { [weak self] status in
             self?.handlePtzStatusChange(status)
@@ -687,8 +704,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         false
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if isQuitting || isSystemShutdownEvent() {
+            isQuitting = true
+            return .terminateNow
+        }
+        // Pressing ⌘Q or Dock → Quit always closes the main window into Menu Bar mode
+        // instead of killing the Menu Bar icon & background notifications.
+        // Use "Quit Babyline Monitor" in the Menu Bar icon (or ⌥⌘Q) to exit completely.
+        if !isInTaskbarMode || window?.isVisible == true {
+            enterTaskbarMode()
+        }
+        return .terminateCancel
+    }
+
+    private func isSystemShutdownEvent() -> Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              let reasonDesc = event.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) else {
+            return false
+        }
+        let reason = reasonDesc.enumCodeValue
+        let systemReasons: Set<OSType> = [
+            OSType(kAELogOut),
+            OSType(kAEReallyLogOut),
+            OSType(kAERestart),
+            OSType(kAEShutDown)
+        ]
+        return systemReasons.contains(reason)
+    }
+
+    @objc private func systemWillPowerOff() {
+        isQuitting = true
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         isQuitting = true
+        sigtermSource?.cancel()
+        sigtermSource = nil
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         backgroundHandoffWork?.cancel()
         foregroundHandoffWork?.cancel()
         if let monitor = keyEventMonitor {
@@ -1484,7 +1537,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     // MARK: - Menu Bar (NSStatusItem) & Main Menu
 
     private func setupStatusBar() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.isVisible = true
         let menu = NSMenu()
         menu.autoenablesItems = false
 
@@ -1543,7 +1597,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         menu.addItem(startInMenuBarItem)
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "Quit Babyline Monitor", action: #selector(quitApp), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "Quit Babyline Monitor", action: #selector(quitApp), keyEquivalent: "")
         quitItem.target = self
         menu.addItem(quitItem)
 
@@ -1564,7 +1618,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         hideOthers.keyEquivalentModifierMask = [.command, .option]
         appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        let quit = appMenu.addItem(withTitle: "Quit Babyline Monitor", action: #selector(quitApp), keyEquivalent: "q")
+        let closeToBar = appMenu.addItem(withTitle: "Close to Menu Bar", action: #selector(closeToMenuBar), keyEquivalent: "q")
+        closeToBar.target = self
+        let quit = appMenu.addItem(withTitle: "Quit Completely", action: #selector(quitApp), keyEquivalent: "q")
+        quit.keyEquivalentModifierMask = [.command, .option]
         quit.target = self
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
@@ -1733,6 +1790,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     private func updateMenuBarUI() {
         let configured = !manager.state.cameras.isEmpty
+        statusItem?.isVisible = true
         if let button = statusItem?.button {
             let disconnected = !configured || statusKind == "error"
             let symbol = disconnected ? "video.slash.fill" : "video.fill"
@@ -1808,9 +1866,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         isInTaskbarMode = true
         window.orderOut(nil)
 
-        // Always drop cleanly to taskbar/menu-bar-only mode (no Dock icon) when main window is closed
-        if NSApp.activationPolicy() != .accessory {
-            NSApp.setActivationPolicy(.accessory)
+        // Defer policy switch to next runloop tick so closing/terminating events finish cleanly
+        // without hiding or disturbing the Menu Bar status item.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isInTaskbarMode, !self.isQuitting else { return }
+            if NSApp.activationPolicy() != .accessory {
+                NSApp.setActivationPolicy(.accessory)
+            }
+            self.statusItem?.isVisible = true
+            self.updateMenuBarUI()
         }
 
         if let stream = activeStreamName {
@@ -2331,6 +2395,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         connectSheet?.present(on: window)
     }
 
+    @objc private func closeToMenuBar() {
+        enterTaskbarMode()
+    }
+
     @objc private func quitApp() {
         isQuitting = true
         NSApp.terminate(nil)
@@ -2567,6 +2635,8 @@ enum BabylineMonitorMain {
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
-        app.run()
+        withExtendedLifetime(delegate) {
+            app.run()
+        }
     }
 }
