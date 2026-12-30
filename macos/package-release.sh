@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Babyline Monitor"
-VERSION="${1:-${APP_VERSION:-1.1.0}}"
+VERSION="${1:-${APP_VERSION:-1.2.0}}"
 VERSION="${VERSION#v}"
 ARCH="$(uname -m)"
 APP_BUNDLE="$ROOT_DIR/dist/$APP_NAME.app"

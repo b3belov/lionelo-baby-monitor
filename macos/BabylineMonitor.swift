@@ -59,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     // Empty state & native HUD overlays over video
     private var emptyOverlay: NSView!
     private var alertPill: NSVisualEffectView!
+    private var alertPillLabel: NSTextField!
     private var miniHud: NSVisualEffectView!
     private var miniMuteBtn: NSButton!
 
@@ -69,12 +70,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var floatBtn: NSButton!
     private var accountBtn: NSButton!
 
-    // Native Bottom Bar controls
+    // Native Bottom Bar & Alerts Popover controls
     private var muteBtn: NSButton!
     private var volumeSlider: NSSlider!
     private var levelIndicator: NSLevelIndicator!
-    private var alertSwitch: NSSwitch!
-    private var thresholdSlider: NSSlider!
+    private var alertsBtn: NSButton!
+    private var alertsPopover: NSPopover!
+    private var soundAlertSwitch: NSSwitch!
+    private var soundThresholdSlider: NSSlider!
+    private var popoverAudioMeter: NSLevelIndicator!
+    private var motionAlertSwitch: NSSwitch!
+    private var motionThresholdSlider: NSSlider!
+    private var popoverMotionMeter: NSLevelIndicator!
+    private var chimeSwitch: NSSwitch!
     private var snapshotBtn: NSButton!
     private var fullscreenBtn: NSButton!
     private var reconnectBtn: NSButton!
@@ -87,6 +95,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var floatOnTopItem: NSMenuItem!
     private var miniModeItem: NSMenuItem!
     private var muteItem: NSMenuItem!
+    private var soundAlertMenuItem: NSMenuItem!
+    private var motionAlertMenuItem: NSMenuItem!
     private var hdItem: NSMenuItem!
     private var sdItem: NSMenuItem!
 
@@ -101,17 +111,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var muted = false
     private var alwaysOnTop = false
     private var miniMode = false
+
     private var soundAlertEnabled = false
-    private var alertThreshold: Double = 45
+    private var soundThreshold: Double = 45
     private var soundAlertActive = false
     private var loudSince: Date?
-    private var alertHoldUntil: Date = .distantPast
-    private var lastNotificationAt: Date = .distantPast
+    private var soundHoldUntil: Date = .distantPast
+    private var lastSoundNotificationAt: Date = .distantPast
+
+    private var motionAlertEnabled = false
+    private var motionThreshold: Double = 30
+    private var motionAlertActive = false
+    private var motionHotFrames = 0
+    private var motionHoldUntil: Date = .distantPast
+    private var lastMotionNotificationAt: Date = .distantPast
+
+    private var alertChimeEnabled = true
+
     private var statusKind = "idle"
     private var statusText = "Starting…"
     private var playerLoaded = false
     private var normalWindowFrame: NSRect?
     private var isQuitting = false
+
+    private var anyAlertEnabled: Bool { soundAlertEnabled || motionAlertEnabled }
+    private var anyAlertActive: Bool { soundAlertActive || motionAlertActive }
 
     private var activeCamera: CameraRecord? {
         guard activeCameraIndex >= 0 && activeCameraIndex < manager.state.cameras.count else { return nil }
@@ -133,6 +157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         UNUserNotificationCenter.current().delegate = self
+        loadSavedAlertPreferences()
         setupMainMenu()
         setupStatusBar()
         setupWindow()
@@ -382,34 +407,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         levelIndicator.levelIndicatorStyle = .continuousCapacity
         levelIndicator.minValue = 0
         levelIndicator.maxValue = 100
-        levelIndicator.warningValue = alertThreshold
+        levelIndicator.warningValue = soundThreshold
         levelIndicator.criticalValue = 88
         levelIndicator.doubleValue = 0
         levelIndicator.toolTip = "Live nursery audio level"
         levelIndicator.translatesAutoresizingMaskIntoConstraints = false
-        levelIndicator.widthAnchor.constraint(equalToConstant: 64).isActive = true
+        levelIndicator.widthAnchor.constraint(equalToConstant: 72).isActive = true
         levelIndicator.heightAnchor.constraint(equalToConstant: 12).isActive = true
 
         let div1 = makeVerticalSeparator()
 
-        alertSwitch = NSSwitch()
-        alertSwitch.controlSize = .small
-        alertSwitch.state = .off
-        alertSwitch.toolTip = "Notify when nursery sound crosses threshold"
-        alertSwitch.target = self
-        alertSwitch.action = #selector(alertSwitchChanged)
+        alertsBtn = NSButton(frame: .zero)
+        alertsBtn.bezelStyle = .rounded
+        alertsBtn.image = NSImage(systemSymbolName: "bell.slash", accessibilityDescription: "Alerts")
+        alertsBtn.imagePosition = .imageLeading
+        alertsBtn.title = "Alerts"
+        alertsBtn.toolTip = "Configure Sound & Movement Alerts"
+        alertsBtn.target = self
+        alertsBtn.action = #selector(toggleAlertsPopover)
 
-        let alertText = NSTextField(labelWithString: "Alert")
-        alertText.font = .systemFont(ofSize: 12, weight: .medium)
-        alertText.textColor = .labelColor
-
-        thresholdSlider = NSSlider(value: alertThreshold, minValue: 10, maxValue: 90, target: self, action: #selector(thresholdChanged))
-        thresholdSlider.controlSize = .small
-        thresholdSlider.isContinuous = true
-        thresholdSlider.isEnabled = false
-        thresholdSlider.toolTip = "Sound alert trigger threshold"
-        thresholdSlider.translatesAutoresizingMaskIntoConstraints = false
-        thresholdSlider.widthAnchor.constraint(equalToConstant: 62).isActive = true
+        buildAlertsPopover()
 
         let div2 = makeVerticalSeparator()
 
@@ -432,7 +449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let row = NSStackView(views: [
             muteBtn, volumeSlider, levelIndicator,
             div1,
-            alertSwitch, alertText, thresholdSlider,
+            alertsBtn,
             flexSpacer,
             div2,
             snapshotBtn, fullscreenBtn, reconnectBtn, rtspBtn
@@ -450,6 +467,145 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         ])
 
         return bar
+    }
+
+    private func buildAlertsPopover() {
+        let vc = NSViewController()
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 296, height: 224))
+        root.translatesAutoresizingMaskIntoConstraints = false
+
+        let header = NSTextField(labelWithString: "Nursery Alerts")
+        header.font = .systemFont(ofSize: 13.5, weight: .semibold)
+
+        // Sound Alert section
+        soundAlertSwitch = NSSwitch()
+        soundAlertSwitch.controlSize = .small
+        soundAlertSwitch.state = soundAlertEnabled ? .on : .off
+        soundAlertSwitch.target = self
+        soundAlertSwitch.action = #selector(soundAlertSwitchChanged)
+
+        let soundTitle = NSTextField(labelWithString: "Sound Alert")
+        soundTitle.font = .systemFont(ofSize: 12.5, weight: .medium)
+        let soundSpacer = NSView()
+        soundSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let soundHeaderRow = NSStackView(views: [soundTitle, soundSpacer, soundAlertSwitch])
+        soundHeaderRow.orientation = .horizontal
+        soundHeaderRow.alignment = .centerY
+
+        popoverAudioMeter = NSLevelIndicator()
+        popoverAudioMeter.levelIndicatorStyle = .continuousCapacity
+        popoverAudioMeter.minValue = 0
+        popoverAudioMeter.maxValue = 100
+        popoverAudioMeter.warningValue = soundThreshold
+        popoverAudioMeter.criticalValue = 88
+        popoverAudioMeter.translatesAutoresizingMaskIntoConstraints = false
+        popoverAudioMeter.heightAnchor.constraint(equalToConstant: 10).isActive = true
+
+        soundThresholdSlider = NSSlider(value: soundThreshold, minValue: 10, maxValue: 90, target: self, action: #selector(soundThresholdChanged))
+        soundThresholdSlider.controlSize = .small
+        soundThresholdSlider.isContinuous = true
+        soundThresholdSlider.isEnabled = soundAlertEnabled
+        let soundTrigLabel = NSTextField(labelWithString: "Trigger")
+        soundTrigLabel.font = .systemFont(ofSize: 11)
+        soundTrigLabel.textColor = .secondaryLabelColor
+        let soundSliderRow = NSStackView(views: [soundTrigLabel, soundThresholdSlider])
+        soundSliderRow.orientation = .horizontal
+        soundSliderRow.alignment = .centerY
+        soundSliderRow.spacing = 8
+
+        let sep1 = NSBox()
+        sep1.boxType = .separator
+
+        // Movement Alert section
+        motionAlertSwitch = NSSwitch()
+        motionAlertSwitch.controlSize = .small
+        motionAlertSwitch.state = motionAlertEnabled ? .on : .off
+        motionAlertSwitch.target = self
+        motionAlertSwitch.action = #selector(motionAlertSwitchChanged)
+
+        let motionTitle = NSTextField(labelWithString: "Movement Alert")
+        motionTitle.font = .systemFont(ofSize: 12.5, weight: .medium)
+        let motionSpacer = NSView()
+        motionSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let motionHeaderRow = NSStackView(views: [motionTitle, motionSpacer, motionAlertSwitch])
+        motionHeaderRow.orientation = .horizontal
+        motionHeaderRow.alignment = .centerY
+
+        popoverMotionMeter = NSLevelIndicator()
+        popoverMotionMeter.levelIndicatorStyle = .continuousCapacity
+        popoverMotionMeter.minValue = 0
+        popoverMotionMeter.maxValue = 100
+        popoverMotionMeter.warningValue = motionThreshold
+        popoverMotionMeter.criticalValue = 85
+        popoverMotionMeter.translatesAutoresizingMaskIntoConstraints = false
+        popoverMotionMeter.heightAnchor.constraint(equalToConstant: 10).isActive = true
+
+        motionThresholdSlider = NSSlider(value: motionThreshold, minValue: 10, maxValue: 85, target: self, action: #selector(motionThresholdChanged))
+        motionThresholdSlider.controlSize = .small
+        motionThresholdSlider.isContinuous = true
+        motionThresholdSlider.isEnabled = motionAlertEnabled
+        let motionTrigLabel = NSTextField(labelWithString: "Trigger")
+        motionTrigLabel.font = .systemFont(ofSize: 11)
+        motionTrigLabel.textColor = .secondaryLabelColor
+        let motionSliderRow = NSStackView(views: [motionTrigLabel, motionThresholdSlider])
+        motionSliderRow.orientation = .horizontal
+        motionSliderRow.alignment = .centerY
+        motionSliderRow.spacing = 8
+
+        let sep2 = NSBox()
+        sep2.boxType = .separator
+
+        // Alert Chime toggle
+        chimeSwitch = NSSwitch()
+        chimeSwitch.controlSize = .small
+        chimeSwitch.state = alertChimeEnabled ? .on : .off
+        chimeSwitch.target = self
+        chimeSwitch.action = #selector(chimeSwitchChanged)
+
+        let chimeTitle = NSTextField(labelWithString: "Play Alert Chime")
+        chimeTitle.font = .systemFont(ofSize: 12)
+        chimeTitle.textColor = .secondaryLabelColor
+        let chimeSpacer = NSView()
+        chimeSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let chimeRow = NSStackView(views: [chimeTitle, chimeSpacer, chimeSwitch])
+        chimeRow.orientation = .horizontal
+        chimeRow.alignment = .centerY
+
+        let stack = NSStackView(views: [
+            header,
+            soundHeaderRow, popoverAudioMeter, soundSliderRow,
+            sep1,
+            motionHeaderRow, popoverMotionMeter, motionSliderRow,
+            sep2,
+            chimeRow
+        ])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            root.widthAnchor.constraint(equalToConstant: 296),
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+            soundHeaderRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            popoverAudioMeter.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            soundSliderRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep1.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            motionHeaderRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            popoverMotionMeter.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            motionSliderRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            sep2.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            chimeRow.widthAnchor.constraint(equalTo: stack.widthAnchor)
+        ])
+
+        vc.view = root
+        alertsPopover = NSPopover()
+        alertsPopover.contentViewController = vc
+        alertsPopover.behavior = .transient
     }
 
     private func makeBarIconButton(symbol: String, tooltip: String, action: Selector) -> NSButton {
@@ -536,11 +692,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         icon.image = NSImage(systemSymbolName: "bell.badge.fill", accessibilityDescription: nil)
         icon.contentTintColor = .systemOrange
 
-        let label = NSTextField(labelWithString: "Sound detected in nursery")
-        label.font = .systemFont(ofSize: 12.5, weight: .semibold)
-        label.textColor = .white
+        alertPillLabel = NSTextField(labelWithString: "Sound detected in nursery")
+        alertPillLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        alertPillLabel.textColor = .white
 
-        let stack = NSStackView(views: [icon, label])
+        let stack = NSStackView(views: [icon, alertPillLabel])
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 6
@@ -672,6 +828,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         muteItem.keyEquivalentModifierMask = [.command, .shift]
         muteItem.target = self
         menu.addItem(muteItem)
+
+        soundAlertMenuItem = NSMenuItem(title: "Sound Alert", action: #selector(toggleSoundAlertFromMenu), keyEquivalent: "")
+        soundAlertMenuItem.target = self
+        menu.addItem(soundAlertMenuItem)
+
+        motionAlertMenuItem = NSMenuItem(title: "Movement Alert", action: #selector(toggleMotionAlertFromMenu), keyEquivalent: "")
+        motionAlertMenuItem.target = self
+        menu.addItem(motionAlertMenuItem)
+        menu.addItem(.separator())
 
         hdItem = NSMenuItem(title: "Quality: HD (1080p)", action: #selector(selectHD), keyEquivalent: "")
         hdItem.target = self
@@ -838,12 +1003,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
         miniMuteBtn.image = NSImage(systemSymbolName: muteSymbol, accessibilityDescription: muted ? "Unmute" : "Mute")
         miniMuteBtn.contentTintColor = muted ? .systemRed : nil
+
+        if anyAlertActive {
+            alertsBtn.image = NSImage(systemSymbolName: "bell.badge.fill", accessibilityDescription: "Alert active")
+            alertsBtn.contentTintColor = .systemOrange
+        } else if anyAlertEnabled {
+            alertsBtn.image = NSImage(systemSymbolName: "bell.fill", accessibilityDescription: "Alerts enabled")
+            alertsBtn.contentTintColor = .controlAccentColor
+        } else {
+            alertsBtn.image = NSImage(systemSymbolName: "bell.slash", accessibilityDescription: "Alerts off")
+            alertsBtn.contentTintColor = nil
+        }
+
+        var activeList: [String] = []
+        if soundAlertEnabled { activeList.append("Sound") }
+        if motionAlertEnabled { activeList.append("Movement") }
+        alertsBtn.title = activeList.isEmpty ? "Alerts" : activeList.joined(separator: " + ")
+        alertsBtn.toolTip = activeList.isEmpty
+            ? "Configure Sound & Movement Alerts"
+            : "Active: \(activeList.joined(separator: ", "))"
     }
 
     private func updateMenuBarUI() {
         if let button = statusItem?.button {
             let symbol: String
-            if soundAlertActive {
+            if anyAlertActive {
                 symbol = "bell.badge.fill"
             } else if muted && !manager.state.cameras.isEmpty {
                 symbol = "video.slash.fill"
@@ -852,7 +1036,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             }
             if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "Babyline Monitor") {
                 let styled = img.withSymbolConfiguration(.init(pointSize: 14, weight: .medium)) ?? img
-                if soundAlertActive {
+                if anyAlertActive {
                     styled.isTemplate = false
                     button.contentTintColor = .systemOrange
                 } else {
@@ -871,6 +1055,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         miniModeItem?.state = miniMode ? .on : .off
         muteItem?.title = muted ? "Unmute Audio" : "Mute Audio"
         muteItem?.isEnabled = configured
+        soundAlertMenuItem?.state = soundAlertEnabled ? .on : .off
+        motionAlertMenuItem?.state = motionAlertEnabled ? .on : .off
         hdItem?.state = quality == "hd" ? .on : .off
         sdItem?.state = quality == "sd" ? .on : .off
         hdItem?.isEnabled = configured
@@ -1050,22 +1236,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         updateMenuBarUI()
     }
 
-    @objc private func alertSwitchChanged() {
-        soundAlertEnabled = (alertSwitch.state == .on)
-        thresholdSlider.isEnabled = soundAlertEnabled
-        if soundAlertEnabled {
+    private func loadSavedAlertPreferences() {
+        let d = UserDefaults.standard
+        soundAlertEnabled = d.bool(forKey: "AlertSoundEnabled")
+        motionAlertEnabled = d.bool(forKey: "AlertMotionEnabled")
+        if d.object(forKey: "AlertSoundThreshold") != nil {
+            soundThreshold = d.double(forKey: "AlertSoundThreshold")
+        }
+        if d.object(forKey: "AlertMotionThreshold") != nil {
+            motionThreshold = d.double(forKey: "AlertMotionThreshold")
+        }
+        if d.object(forKey: "AlertChimeEnabled") != nil {
+            alertChimeEnabled = d.bool(forKey: "AlertChimeEnabled")
+        }
+    }
+
+    private func saveAlertPreferences() {
+        let d = UserDefaults.standard
+        d.set(soundAlertEnabled, forKey: "AlertSoundEnabled")
+        d.set(motionAlertEnabled, forKey: "AlertMotionEnabled")
+        d.set(soundThreshold, forKey: "AlertSoundThreshold")
+        d.set(motionThreshold, forKey: "AlertMotionThreshold")
+        d.set(alertChimeEnabled, forKey: "AlertChimeEnabled")
+    }
+
+    @objc private func toggleAlertsPopover() {
+        if alertsPopover.isShown {
+            alertsPopover.performClose(nil)
+        } else {
+            alertsPopover.show(relativeTo: alertsBtn.bounds, of: alertsBtn, preferredEdge: .maxY)
+        }
+    }
+
+    private func setSoundAlertEnabled(_ enabled: Bool) {
+        soundAlertEnabled = enabled
+        soundAlertSwitch?.state = enabled ? .on : .off
+        soundThresholdSlider?.isEnabled = enabled
+        if enabled {
             requestNotificationPermission()
             webView.evaluateJavaScript("window.playerApi?.resumeAudio()", completionHandler: nil)
         } else {
             loudSince = nil
-            alertHoldUntil = .distantPast
-            setSoundAlertActive(false)
+            soundHoldUntil = .distantPast
+            soundAlertActive = false
+            refreshAlertBanner()
         }
+        saveAlertPreferences()
+        updateControlsAppearance()
+        updateMenuBarUI()
     }
 
-    @objc private func thresholdChanged() {
-        alertThreshold = thresholdSlider.doubleValue
-        levelIndicator.warningValue = alertThreshold
+    private func setMotionAlertEnabled(_ enabled: Bool) {
+        motionAlertEnabled = enabled
+        motionAlertSwitch?.state = enabled ? .on : .off
+        motionThresholdSlider?.isEnabled = enabled
+        if enabled {
+            requestNotificationPermission()
+        } else {
+            motionHotFrames = 0
+            motionHoldUntil = .distantPast
+            motionAlertActive = false
+            refreshAlertBanner()
+        }
+        saveAlertPreferences()
+        updateControlsAppearance()
+        updateMenuBarUI()
+    }
+
+    @objc private func soundAlertSwitchChanged() {
+        setSoundAlertEnabled(soundAlertSwitch.state == .on)
+    }
+
+    @objc private func motionAlertSwitchChanged() {
+        setMotionAlertEnabled(motionAlertSwitch.state == .on)
+    }
+
+    @objc private func toggleSoundAlertFromMenu() {
+        setSoundAlertEnabled(!soundAlertEnabled)
+    }
+
+    @objc private func toggleMotionAlertFromMenu() {
+        setMotionAlertEnabled(!motionAlertEnabled)
+    }
+
+    @objc private func soundThresholdChanged() {
+        soundThreshold = soundThresholdSlider.doubleValue
+        levelIndicator.warningValue = soundThreshold
+        popoverAudioMeter.warningValue = soundThreshold
+        saveAlertPreferences()
+    }
+
+    @objc private func motionThresholdChanged() {
+        motionThreshold = motionThresholdSlider.doubleValue
+        popoverMotionMeter.warningValue = motionThreshold
+        saveAlertPreferences()
+    }
+
+    @objc private func chimeSwitchChanged() {
+        alertChimeEnabled = (chimeSwitch.state == .on)
+        saveAlertPreferences()
     }
 
     @objc private func takeSnapshot() {
@@ -1106,39 +1375,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         NSApp.terminate(nil)
     }
 
-    // MARK: - Sound Alert Evaluation
+    // MARK: - Sound & Movement Alert Evaluation
 
     private func handleAudioLevel(_ level: Double) {
         levelIndicator.doubleValue = level
+        popoverAudioMeter?.doubleValue = level
         guard soundAlertEnabled else { return }
 
         let now = Date()
-        if level >= alertThreshold {
+        if level >= soundThreshold {
             if loudSince == nil { loudSince = now }
             if let since = loudSince, now.timeIntervalSince(since) >= 0.6 {
-                alertHoldUntil = now.addingTimeInterval(3.5)
-                setSoundAlertActive(true)
-                if now.timeIntervalSince(lastNotificationAt) >= 15 {
-                    lastNotificationAt = now
-                    NSSound(named: NSSound.Name("Glass"))?.play()
-                    NSApp.requestUserAttention(.informationalRequest)
-                    postNotification(title: activeCamera?.name ?? "Babyline 8.4", body: "Sound detected in nursery")
+                soundHoldUntil = now.addingTimeInterval(3.5)
+                if !soundAlertActive {
+                    soundAlertActive = true
+                    refreshAlertBanner()
+                }
+                if now.timeIntervalSince(lastSoundNotificationAt) >= 15 {
+                    lastSoundNotificationAt = now
+                    fireAlertFeedback(body: "Sound detected in nursery")
                 }
             }
         } else {
             loudSince = nil
-            if now >= alertHoldUntil {
-                setSoundAlertActive(false)
+            if soundAlertActive && now >= soundHoldUntil {
+                soundAlertActive = false
+                refreshAlertBanner()
             }
         }
     }
 
-    private func setSoundAlertActive(_ active: Bool) {
-        guard soundAlertActive != active else { return }
-        soundAlertActive = active
+    private func handleMotionLevel(_ level: Double) {
+        popoverMotionMeter?.doubleValue = level
+        guard motionAlertEnabled else { return }
+
+        let now = Date()
+        if level >= motionThreshold {
+            motionHotFrames += 1
+            // Require 2 consecutive samples above threshold (~0.5s visible, ~1-2s when hidden)
+            if motionHotFrames >= 2 {
+                motionHoldUntil = now.addingTimeInterval(3.5)
+                if !motionAlertActive {
+                    motionAlertActive = true
+                    refreshAlertBanner()
+                }
+                if now.timeIntervalSince(lastMotionNotificationAt) >= 15 {
+                    lastMotionNotificationAt = now
+                    fireAlertFeedback(body: "Movement detected in nursery")
+                }
+            }
+        } else {
+            motionHotFrames = 0
+            if motionAlertActive && now >= motionHoldUntil {
+                motionAlertActive = false
+                refreshAlertBanner()
+            }
+        }
+    }
+
+    private func fireAlertFeedback(body: String) {
+        if alertChimeEnabled {
+            NSSound(named: NSSound.Name("Glass"))?.play()
+        }
+        NSApp.requestUserAttention(.informationalRequest)
+        postNotification(title: activeCamera?.name ?? "Babyline 8.4", body: body)
+    }
+
+    private func refreshAlertBanner() {
+        let active = anyAlertActive
+        if soundAlertActive && motionAlertActive {
+            alertPillLabel.stringValue = "Sound & movement detected"
+        } else if motionAlertActive {
+            alertPillLabel.stringValue = "Movement detected in nursery"
+        } else if soundAlertActive {
+            alertPillLabel.stringValue = "Sound detected in nursery"
+        }
         alertPill.isHidden = !active
         stageContainer.layer?.borderWidth = active ? 3 : 0
         stageContainer.layer?.borderColor = active ? NSColor.systemOrange.cgColor : nil
+        updateControlsAppearance()
         updateMenuBarUI()
     }
 
@@ -1173,6 +1488,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 handleAudioLevel(lvl)
             } else if let lvlInt = body["level"] as? Int {
                 handleAudioLevel(Double(lvlInt))
+            }
+
+        case "motionLevel":
+            if let lvl = body["level"] as? Double {
+                handleMotionLevel(lvl)
+            } else if let lvlInt = body["level"] as? Int {
+                handleMotionLevel(Double(lvlInt))
             }
 
         case "startWindowDrag":

@@ -1,6 +1,6 @@
 {
   "name": "lionelo-baby-monitor",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "description": "Local PC/Mac viewer for Lionelo Babyline 8.4 (Tuya) powered by go2rtc",
   "type": "module",

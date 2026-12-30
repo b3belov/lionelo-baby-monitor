@@ -169,6 +169,69 @@
     let smoothedLevel = 0;
     let loggedFirstLevel = false;
 
+    // Lightweight 64x36 local grayscale frame-diff motion detector (works in daylight & IR night vision)
+    const MOTION_W = 64;
+    const MOTION_H = 36;
+    const motionCanvas = document.createElement('canvas');
+    motionCanvas.width = MOTION_W;
+    motionCanvas.height = MOTION_H;
+    const motionCtx = motionCanvas.getContext('2d', { willReadFrequently: true });
+    let motionTimer = 0;
+    let prevLuma = null;
+    let smoothedMotion = 0;
+
+    function stopMotionDetector() {
+      if (motionTimer) {
+        clearInterval(motionTimer);
+        motionTimer = 0;
+      }
+      prevLuma = null;
+      smoothedMotion = 0;
+      post({ type: 'motionLevel', level: 0 });
+    }
+
+    function startMotionDetector() {
+      stopMotionDetector();
+      motionTimer = setInterval(() => {
+        const v = player?.video;
+        if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return;
+        try {
+          motionCtx.drawImage(v, 0, 0, MOTION_W, MOTION_H);
+          const rgba = motionCtx.getImageData(0, 0, MOTION_W, MOTION_H).data;
+          const totalPixels = MOTION_W * MOTION_H;
+          const curLuma = new Uint8Array(totalPixels);
+
+          for (let i = 0, p = 0; i < totalPixels; i++, p += 4) {
+            curLuma[i] = (rgba[p] * 77 + rgba[p + 1] * 150 + rgba[p + 2] * 29) >> 8;
+          }
+
+          if (!prevLuma) {
+            prevLuma = curLuma;
+            return;
+          }
+
+          let changed = 0;
+          for (let i = 0; i < totalPixels; i++) {
+            const diff = curLuma[i] - prevLuma[i];
+            if (diff > 20 || diff < -20) changed++;
+          }
+          prevLuma = curLuma;
+
+          const ratio = changed / totalPixels;
+          // Ignore sudden full-frame exposure / IR night-vision cut transitions (>65% pixels jumping at once)
+          const rawScore = ratio > 0.65
+            ? 0
+            : Math.min(100, Math.round(Math.sqrt(ratio / 0.18) * 100));
+
+          smoothedMotion = rawScore >= smoothedMotion
+            ? Math.round(smoothedMotion * 0.35 + rawScore * 0.65)
+            : Math.round(smoothedMotion * 0.65 + rawScore * 0.35);
+
+          post({ type: 'motionLevel', level: smoothedMotion });
+        } catch {}
+      }, 250);
+    }
+
     function rmsToMeter(rms) {
       if (!Number.isFinite(rms) || rms <= 0.0005) return 0;
       // Perceptual dB scale: -52 dBFS -> 0, -4 dBFS -> 100
@@ -308,6 +371,7 @@
     function loadStream(streamName) {
       currentStream = streamName || '';
       stopMeter();
+      stopMotionDetector();
       if (player) {
         player.ondisconnect();
         player = null;
@@ -320,7 +384,10 @@
 
       const p = document.createElement('baby-video');
       p.onState = (kind, text) => post({ type: 'status', kind, text });
-      p.onStream = (stream) => startMeter(stream);
+      p.onStream = (stream) => {
+        startMeter(stream);
+        startMotionDetector();
+      };
       host.appendChild(p);
       player = p;
 
@@ -330,6 +397,7 @@
         post({ type: 'audioState', muted: p.video.muted || p.video.volume === 0, volume: Math.round(p.video.volume * 100) });
       });
       p.video.addEventListener('playing', () => {
+        if (!motionTimer) startMotionDetector();
         if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
         post({ type: 'audioState', muted: p.video.muted || p.video.volume === 0, volume: Math.round(p.video.volume * 100) });
       });
@@ -385,6 +453,7 @@
 
     window.addEventListener('beforeunload', () => {
       stopMeter();
+      stopMotionDetector();
       player?.ondisconnect();
     });
 
