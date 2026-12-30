@@ -973,7 +973,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
         qualityControl = NSSegmentedControl(labels: ["HD", "SD"], trackingMode: .selectOne, target: self, action: #selector(qualitySegmentChanged))
         qualityControl.segmentStyle = .texturedRounded
-        qualityControl.selectedSegment = 0
+        qualityControl.selectedSegment = quality == "sd" ? 1 : 0
         qualityControl.setWidth(40, forSegment: 0)
         qualityControl.setWidth(40, forSegment: 1)
 
@@ -1969,18 +1969,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let next = qualityControl.selectedSegment == 1 ? "sd" : "hd"
         guard next != quality else { return }
         quality = next
+        saveAlertPreferences()
         syncCameraUI(reloadStream: true)
     }
 
     @objc private func selectHD() {
         guard quality != "hd" else { return }
         quality = "hd"
+        saveAlertPreferences()
         syncCameraUI(reloadStream: true)
     }
 
     @objc private func selectSD() {
         guard quality != "sd" else { return }
         quality = "sd"
+        saveAlertPreferences()
         syncCameraUI(reloadStream: true)
     }
 
@@ -2125,6 +2128,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
         ptzInvertControls = d.bool(forKey: "PTZInvertControls")
         startInMenuBarOnly = d.bool(forKey: "StartInMenuBarOnly")
+        if let savedQuality = d.string(forKey: "StreamQuality"), savedQuality == "sd" || savedQuality == "hd" {
+            quality = savedQuality
+        }
     }
 
     private func saveAlertPreferences() {
@@ -2136,6 +2142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         d.set(alertChimeEnabled, forKey: "AlertChimeEnabled")
         d.set(ptzInvertControls, forKey: "PTZInvertControls")
         d.set(startInMenuBarOnly, forKey: "StartInMenuBarOnly")
+        d.set(quality, forKey: "StreamQuality")
     }
 
     @objc private func toggleAlertsPopover() {

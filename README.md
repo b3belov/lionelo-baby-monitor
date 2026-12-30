@@ -83,10 +83,10 @@ A zero-dependency Node.js browser viewer (`http://127.0.0.1:3840`) is also inclu
 
 ## Releases
 
-GitHub Actions builds and publishes the macOS app on `v*` tags and manual workflow runs via [Release macOS App](https://github.com/b3belov/lionelo-baby-monitor/actions/workflows/release.yml). To publish a release, commit your changes and push a version tag such as `v1.4.1`:
+GitHub Actions builds and publishes the macOS app on `v*` tags and manual workflow runs via [Release macOS App](https://github.com/b3belov/lionelo-baby-monitor/actions/workflows/release.yml). To publish a release, commit your changes and push a version tag such as `v1.4.2`:
 
 ```sh
-git tag v1.4.1 && git push origin v1.4.1
+git tag v1.4.2 && git push origin v1.4.2
 ```
 
 If a release already exists for that tag, re-running **Release macOS App** manually with the tag name rebuilds from source and replaces the attached DMG, ZIP, and `SHA256SUMS.txt`.
