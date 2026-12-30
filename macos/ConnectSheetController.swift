@@ -4,12 +4,14 @@ import Foundation
 @MainActor
 final class ConnectSheetController: NSObject {
     private let sheetWindow: NSWindow
+    private let contentRoot = NSView()
     private let emailField = NSTextField()
     private let passwordField = NSSecureTextField()
     private let plainPasswordField = NSTextField()
     private let showPasswordBtn = NSButton(title: "Show", target: nil, action: nil)
     private let regionPopup = NSPopUpButton()
     private let deviceIdField = NSTextField()
+    private let statusIcon = NSImageView()
     private let lanHintLabel = NSTextField(labelWithString: "Scanning local Wi-Fi for camera…")
     private let errorLabel = NSTextField(wrappingLabelWithString: "")
     private let spinner = NSProgressIndicator()
@@ -33,12 +35,12 @@ final class ConnectSheetController: NSObject {
         self.onDisconnected = onDisconnected
 
         self.sheetWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 440, height: 344),
+            contentRect: NSRect(x: 0, y: 0, width: 452, height: 290),
             styleMask: [.titled],
             backing: .buffered,
             defer: false
         )
-        self.sheetWindow.title = "Connect Tuya Smart"
+        self.sheetWindow.title = "Tuya Smart Account"
         super.init()
         buildUI()
     }
@@ -47,53 +49,108 @@ final class ConnectSheetController: NSObject {
         hostWindow = parent
         errorLabel.stringValue = ""
         errorLabel.isHidden = true
-        signOutBtn.isHidden = manager.state.cameras.isEmpty
+
+        let connectedCam = manager.state.cameras.first
+        signOutBtn.isHidden = (connectedCam == nil)
+        if let cam = connectedCam {
+            statusIcon.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)
+            statusIcon.contentTintColor = .systemGreen
+            lanHintLabel.stringValue = "Connected: \(cam.name) (\(cam.region))"
+            if deviceIdField.stringValue.isEmpty {
+                deviceIdField.stringValue = cam.deviceId
+            }
+        } else {
+            statusIcon.image = NSImage(systemSymbolName: "wifi", accessibilityDescription: nil)
+            statusIcon.contentTintColor = .secondaryLabelColor
+            lanHintLabel.stringValue = "Scanning local Wi-Fi for camera…"
+        }
+
         setBusy(false)
+        resizeSheetToFit()
 
         parent.beginSheet(sheetWindow) { _ in }
         sheetWindow.makeFirstResponder(emailField)
 
-        Task { [weak self] in
-            let devices = await Go2RtcManager.discoverLanDevices(timeoutSeconds: 3.5)
-            guard let self else { return }
-            if let first = devices.first {
-                self.lanHintLabel.stringValue = "Camera found on Wi-Fi: \(first.ip) (Tuya v\(first.version.isEmpty ? "3.4" : first.version))"
-                if self.deviceIdField.stringValue.isEmpty {
-                    self.deviceIdField.stringValue = first.deviceId
+        if connectedCam == nil {
+            Task { [weak self] in
+                let devices = await Go2RtcManager.discoverLanDevices(timeoutSeconds: 3.5)
+                guard let self else { return }
+                if let first = devices.first {
+                    self.statusIcon.image = NSImage(systemSymbolName: "wifi", accessibilityDescription: nil)
+                    self.statusIcon.contentTintColor = .systemGreen
+                    self.lanHintLabel.stringValue = "Camera detected on Wi-Fi: \(first.ip) (Tuya v\(first.version.isEmpty ? "3.4" : first.version))"
+                    if self.deviceIdField.stringValue.isEmpty {
+                        self.deviceIdField.stringValue = first.deviceId
+                    }
+                } else {
+                    self.statusIcon.image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil)
+                    self.statusIcon.contentTintColor = .secondaryLabelColor
+                    self.lanHintLabel.stringValue = "Credentials are stored locally only (chmod 600)."
                 }
-            } else {
-                self.lanHintLabel.stringValue = "Credentials are stored locally in Application Support (chmod 600)."
             }
         }
     }
 
+    private func resizeSheetToFit() {
+        contentRoot.layoutSubtreeIfNeeded()
+        let fit = contentRoot.fittingSize
+        let targetWidth = max(452, fit.width)
+        let targetHeight = max(250, fit.height)
+        sheetWindow.setContentSize(NSSize(width: targetWidth, height: targetHeight))
+    }
+
     private func buildUI() {
-        let root = NSView(frame: sheetWindow.contentRect(forFrameRect: sheetWindow.frame))
-        root.translatesAutoresizingMaskIntoConstraints = false
-        sheetWindow.contentView = root
+        contentRoot.translatesAutoresizingMaskIntoConstraints = false
+        sheetWindow.contentView = contentRoot
 
         let titleLabel = NSTextField(labelWithString: "Connect Tuya Smart Account")
         titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        titleLabel.setContentHuggingPriority(.required, for: .vertical)
 
         let subtitle = NSTextField(wrappingLabelWithString: "Use your Tuya Smart email and password (not Smart Life or Lionelo Smart).")
         subtitle.font = .systemFont(ofSize: 12)
         subtitle.textColor = .secondaryLabelColor
+        subtitle.setContentHuggingPriority(.required, for: .vertical)
 
-        lanHintLabel.font = .systemFont(ofSize: 11.5)
-        lanHintLabel.textColor = .controlAccentColor
+        statusIcon.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            statusIcon.widthAnchor.constraint(equalToConstant: 14),
+            statusIcon.heightAnchor.constraint(equalToConstant: 14)
+        ])
+
+        lanHintLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        lanHintLabel.textColor = .secondaryLabelColor
+        lanHintLabel.lineBreakMode = .byTruncatingTail
+
+        let statusRow = NSStackView(views: [statusIcon, lanHintLabel])
+        statusRow.orientation = .horizontal
+        statusRow.alignment = .centerY
+        statusRow.spacing = 6
+        statusRow.setContentHuggingPriority(.required, for: .vertical)
+
+        // Form inputs with locked single-line heights so Auto Layout never stretches a row
+        for field in [emailField, passwordField, plainPasswordField, deviceIdField] {
+            field.usesSingleLineMode = true
+            field.lineBreakMode = .byTruncatingTail
+            field.bezelStyle = .roundedBezel
+            field.setContentHuggingPriority(.required, for: .vertical)
+            field.setContentCompressionResistancePriority(.required, for: .vertical)
+            field.translatesAutoresizingMaskIntoConstraints = false
+            field.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        }
 
         emailField.placeholderString = "you@example.com"
-        emailField.usesSingleLineMode = true
-        emailField.lineBreakMode = .byTruncatingTail
-
         passwordField.placeholderString = "Tuya Smart password"
         plainPasswordField.placeholderString = "Tuya Smart password"
         plainPasswordField.isHidden = true
+        deviceIdField.placeholderString = "Optional — auto-discovered"
 
         showPasswordBtn.bezelStyle = .rounded
         showPasswordBtn.controlSize = .regular
         showPasswordBtn.target = self
         showPasswordBtn.action = #selector(toggleShowPassword)
+        showPasswordBtn.setContentHuggingPriority(.required, for: .horizontal)
+        showPasswordBtn.setContentHuggingPriority(.required, for: .vertical)
 
         regionPopup.addItem(withTitle: "Auto-detect (recommended)")
         regionPopup.lastItem?.representedObject = "auto"
@@ -101,19 +158,63 @@ final class ConnectSheetController: NSObject {
             regionPopup.addItem(withTitle: region.label)
             regionPopup.lastItem?.representedObject = region.host
         }
+        regionPopup.setContentHuggingPriority(.required, for: .vertical)
 
-        deviceIdField.placeholderString = "Optional — auto-discovered"
+        // Password field container (stacks secure + plain inputs cleanly at exact height)
+        let pwBox = NSView()
+        pwBox.translatesAutoresizingMaskIntoConstraints = false
+        pwBox.addSubview(passwordField)
+        pwBox.addSubview(plainPasswordField)
+        NSLayoutConstraint.activate([
+            pwBox.heightAnchor.constraint(equalToConstant: 24),
+            passwordField.leadingAnchor.constraint(equalTo: pwBox.leadingAnchor),
+            passwordField.trailingAnchor.constraint(equalTo: pwBox.trailingAnchor),
+            passwordField.centerYAnchor.constraint(equalTo: pwBox.centerYAnchor),
+            plainPasswordField.leadingAnchor.constraint(equalTo: pwBox.leadingAnchor),
+            plainPasswordField.trailingAnchor.constraint(equalTo: pwBox.trailingAnchor),
+            plainPasswordField.centerYAnchor.constraint(equalTo: pwBox.centerYAnchor)
+        ])
+
+        let pwRow = NSStackView(views: [pwBox, showPasswordBtn])
+        pwRow.orientation = .horizontal
+        pwRow.alignment = .centerY
+        pwRow.spacing = 8
+        pwRow.setContentHuggingPriority(.required, for: .vertical)
+
+        let grid = NSGridView(views: [
+            [makeFormLabel("Email:"), emailField],
+            [makeFormLabel("Password:"), pwRow],
+            [makeFormLabel("Region:"), regionPopup],
+            [makeFormLabel("Device ID:"), deviceIdField]
+        ])
+        grid.rowSpacing = 10
+        grid.columnSpacing = 10
+        grid.yPlacement = .center
+        grid.column(at: 0).xPlacement = .trailing
+        grid.column(at: 1).xPlacement = .fill
+        grid.setContentHuggingPriority(.required, for: .vertical)
 
         errorLabel.font = .systemFont(ofSize: 12)
         errorLabel.textColor = .systemRed
         errorLabel.isHidden = true
+        errorLabel.setContentHuggingPriority(.required, for: .vertical)
+
+        let divider = NSBox()
+        divider.boxType = .separator
+        divider.translatesAutoresizingMaskIntoConstraints = false
 
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.isHidden = true
 
         signOutBtn.bezelStyle = .rounded
-        signOutBtn.contentTintColor = .systemRed
+        signOutBtn.attributedTitle = NSAttributedString(
+            string: "Sign Out",
+            attributes: [
+                .foregroundColor: NSColor.systemRed,
+                .font: NSFont.systemFont(ofSize: 13, weight: .regular)
+            ]
+        )
         signOutBtn.target = self
         signOutBtn.action = #selector(handleSignOut)
 
@@ -127,64 +228,41 @@ final class ConnectSheetController: NSObject {
         connectBtn.target = self
         connectBtn.action = #selector(handleConnect)
 
-        // Password container
-        let pwInputBox = NSView()
-        pwInputBox.translatesAutoresizingMaskIntoConstraints = false
-        passwordField.translatesAutoresizingMaskIntoConstraints = false
-        plainPasswordField.translatesAutoresizingMaskIntoConstraints = false
-        pwInputBox.addSubview(passwordField)
-        pwInputBox.addSubview(plainPasswordField)
-        NSLayoutConstraint.activate([
-            passwordField.leadingAnchor.constraint(equalTo: pwInputBox.leadingAnchor),
-            passwordField.trailingAnchor.constraint(equalTo: pwInputBox.trailingAnchor),
-            passwordField.topAnchor.constraint(equalTo: pwInputBox.topAnchor),
-            passwordField.bottomAnchor.constraint(equalTo: pwInputBox.bottomAnchor),
-            plainPasswordField.leadingAnchor.constraint(equalTo: pwInputBox.leadingAnchor),
-            plainPasswordField.trailingAnchor.constraint(equalTo: pwInputBox.trailingAnchor),
-            plainPasswordField.topAnchor.constraint(equalTo: pwInputBox.topAnchor),
-            plainPasswordField.bottomAnchor.constraint(equalTo: pwInputBox.bottomAnchor)
-        ])
-
-        let pwRow = NSStackView(views: [pwInputBox, showPasswordBtn])
-        pwRow.orientation = .horizontal
-        pwRow.spacing = 8
-        showPasswordBtn.setContentHuggingPriority(.required, for: .horizontal)
-
-        let grid = NSGridView(views: [
-            [makeFormLabel("Email:"), emailField],
-            [makeFormLabel("Password:"), pwRow],
-            [makeFormLabel("Region:"), regionPopup],
-            [makeFormLabel("Device ID:"), deviceIdField]
-        ])
-        grid.rowSpacing = 10
-        grid.columnSpacing = 10
-        grid.column(at: 0).xPlacement = .trailing
-        grid.column(at: 1).xPlacement = .fill
-
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let footerRow = NSStackView(views: [signOutBtn, spinner, spacer, cancelBtn, connectBtn])
         footerRow.orientation = .horizontal
         footerRow.spacing = 8
         footerRow.alignment = .centerY
+        footerRow.setContentHuggingPriority(.required, for: .vertical)
 
-        let stack = NSStackView(views: [titleLabel, subtitle, lanHintLabel, grid, errorLabel, footerRow])
+        let headerStack = NSStackView(views: [titleLabel, subtitle, statusRow])
+        headerStack.orientation = .vertical
+        headerStack.alignment = .leading
+        headerStack.spacing = 5
+
+        let stack = NSStackView(views: [headerStack, grid, errorLabel, divider, footerRow])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 10
+        stack.spacing = 14
         stack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(stack)
+        contentRoot.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 18),
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
-            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -18),
-            grid.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            footerRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            contentRoot.widthAnchor.constraint(equalToConstant: 452),
+            stack.topAnchor.constraint(equalTo: contentRoot.topAnchor, constant: 20),
+            stack.leadingAnchor.constraint(equalTo: contentRoot.leadingAnchor, constant: 22),
+            stack.trailingAnchor.constraint(equalTo: contentRoot.trailingAnchor, constant: -22),
+            stack.bottomAnchor.constraint(equalTo: contentRoot.bottomAnchor, constant: -18),
+            headerStack.widthAnchor.constraint(equalTo: stack.widthAnchor),
             subtitle.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            errorLabel.widthAnchor.constraint(equalTo: stack.widthAnchor)
+            grid.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            errorLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            divider.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            footerRow.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
+
+        resizeSheetToFit()
     }
 
     private func makeFormLabel(_ text: String) -> NSTextField {
@@ -192,6 +270,7 @@ final class ConnectSheetController: NSObject {
         lbl.font = .systemFont(ofSize: 12.5, weight: .medium)
         lbl.alignment = .right
         lbl.setContentHuggingPriority(.required, for: .horizontal)
+        lbl.setContentHuggingPriority(.required, for: .vertical)
         return lbl
     }
 
@@ -241,12 +320,14 @@ final class ConnectSheetController: NSObject {
         guard !email.isEmpty, !password.isEmpty else {
             errorLabel.stringValue = "Enter your Tuya Smart email and password."
             errorLabel.isHidden = false
+            resizeSheetToFit()
             return
         }
         let regionHost = (regionPopup.selectedItem?.representedObject as? String) ?? "auto"
         let manualId = deviceIdField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
 
         errorLabel.isHidden = true
+        resizeSheetToFit()
         setBusy(true)
 
         Task { [weak self] in
@@ -267,6 +348,7 @@ final class ConnectSheetController: NSObject {
                 self.setBusy(false)
                 self.errorLabel.stringValue = error.localizedDescription
                 self.errorLabel.isHidden = false
+                self.resizeSheetToFit()
             }
         }
     }
@@ -284,6 +366,7 @@ final class ConnectSheetController: NSObject {
                 self.setBusy(false)
                 self.errorLabel.stringValue = error.localizedDescription
                 self.errorLabel.isHidden = false
+                self.resizeSheetToFit()
             }
         }
     }
