@@ -72,8 +72,7 @@
         };
         this.onState = null;
         this.onStream = null;
-        this.webrtcFailTimer = 0;
-        this.fallbackAttempted = false;
+        this.connectWatchdog = 0;
       }
 
       oninit() {
@@ -83,10 +82,10 @@
         this.video.autoplay = true;
       }
 
-      clearFallbackTimer() {
-        if (this.webrtcFailTimer) {
-          clearTimeout(this.webrtcFailTimer);
-          this.webrtcFailTimer = 0;
+      clearWatchdog() {
+        if (this.connectWatchdog) {
+          clearTimeout(this.connectWatchdog);
+          this.connectWatchdog = 0;
         }
       }
 
@@ -94,24 +93,21 @@
         const ok = super.onconnect();
         if (ok) {
           this.onState?.('connecting', 'Connecting…');
-          this.clearFallbackTimer();
-          if (this.mode === 'webrtc' && !this.fallbackAttempted) {
-            this.webrtcFailTimer = setTimeout(() => {
-              if (this.pcState !== WebSocket.OPEN && this.isConnected) {
-                logNative('warn', 'WebRTC timed out after 10s, switching to MSE fallback');
-                this.fallbackAttempted = true;
-                this.mode = 'mse';
-                this.ondisconnect();
-                this.onconnect();
-              }
-            }, 10000);
-          }
+          this.clearWatchdog();
+          // If Tuya MQTT/ICE stalls during reconnect (e.g. previous session still releasing), retry WebRTC cleanly
+          this.connectWatchdog = setTimeout(() => {
+            if (this.pcState !== WebSocket.OPEN && this.isConnected) {
+              logNative('warn', 'WebRTC handshake timed out after 12s, retrying');
+              this.ondisconnect();
+              this.onconnect();
+            }
+          }, 12000);
         }
         return ok;
       }
 
       ondisconnect() {
-        this.clearFallbackTimer();
+        this.clearWatchdog();
         super.ondisconnect();
       }
 
@@ -122,7 +118,7 @@
             logNative('error', `go2rtc error: ${msg.value}`);
             this.onState?.('error', msg.value || 'Stream error');
           } else if (['mse', 'hls', 'mp4', 'mjpeg'].includes(msg.type)) {
-            this.clearFallbackTimer();
+            this.clearWatchdog();
             logNative('info', `Stream active via ${msg.type.toUpperCase()}: ${msg.value}`);
             this.onState?.('live', `Live · ${msg.type.toUpperCase()}`);
           }
@@ -131,7 +127,7 @@
       }
 
       onpcvideo(ev) {
-        this.clearFallbackTimer();
+        this.clearWatchdog();
         super.onpcvideo(ev);
         if (this.pcState === WebSocket.OPEN) {
           logNative('info', 'Stream active via WebRTC');
