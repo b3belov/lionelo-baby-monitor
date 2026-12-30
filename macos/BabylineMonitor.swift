@@ -509,6 +509,8 @@ private final class PTZHoldButton: NSView {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, NSToolbarDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UNUserNotificationCenterDelegate {
     private let manager = Go2RtcManager()
     private let ptzController = TuyaPTZController()
+    private let backgroundMonitor = BackgroundStreamMonitor()
+    private var backgroundActivity: NSObjectProtocol?
     private var connectSheet: ConnectSheetController?
 
     private var window: NSWindow!
@@ -565,6 +567,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private var statusItem: NSStatusItem!
     private var statusHeaderItem: NSMenuItem!
     private var toggleWindowItem: NSMenuItem!
+    private var startInMenuBarItem: NSMenuItem!
     private var floatOnTopItem: NSMenuItem!
     private var miniModeItem: NSMenuItem!
     private var muteItem: NSMenuItem!
@@ -600,6 +603,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private var lastMotionNotificationAt: Date = .distantPast
 
     private var alertChimeEnabled = true
+    private var startInMenuBarOnly = false
+    private var isInTaskbarMode = false
+    private var backgroundHandoffWork: DispatchWorkItem?
+    private var foregroundHandoffWork: DispatchWorkItem?
     private var ptzInvertControls = false
     private var ptzStatus: PTZStatus = .idle
     private var ptzPressStartedAt: Date?
@@ -635,15 +642,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     // MARK: - Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.regular)
         UNUserNotificationCenter.current().delegate = self
         loadSavedAlertPreferences()
+        let launchHidden = startInMenuBarOnly && !manager.state.cameras.isEmpty
+        isInTaskbarMode = launchHidden
+        NSApp.setActivationPolicy(launchHidden ? .accessory : .regular)
+
         ptzController.onStatusChange = { [weak self] status in
             self?.handlePtzStatusChange(status)
         }
+        configureBackgroundMonitorCallbacks()
         setupMainMenu()
         setupStatusBar()
-        setupWindow()
+        setupWindow(showImmediately: !launchHidden)
         installArrowKeyMonitor()
         requestNotificationPermission()
 
@@ -657,6 +668,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             onDisconnected: { [weak self] in
                 self?.activeCameraIndex = 0
                 self?.ptzController.resetCache()
+                self?.backgroundMonitor.stop()
                 self?.syncCameraUI(reloadStream: true)
             }
         )
@@ -677,11 +689,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     func applicationWillTerminate(_ notification: Notification) {
         isQuitting = true
+        backgroundHandoffWork?.cancel()
+        foregroundHandoffWork?.cancel()
         if let monitor = keyEventMonitor {
             NSEvent.removeMonitor(monitor)
             keyEventMonitor = nil
         }
+        backgroundMonitor.stop()
         ptzController.disconnect()
+        if let activity = backgroundActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            backgroundActivity = nil
+        }
         manager.stop()
     }
 
@@ -689,15 +708,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         stopPtzImmediately()
     }
 
+    private func configureBackgroundMonitorCallbacks() {
+        backgroundMonitor.onStatus = { [weak self] kind, text in
+            guard let self, self.isInTaskbarMode else { return }
+            self.setStatus(kind: kind, text: text)
+        }
+        backgroundMonitor.onAudioLevel = { [weak self] level in
+            guard let self, self.isInTaskbarMode else { return }
+            self.handleAudioLevel(level)
+        }
+        backgroundMonitor.onMotionLevel = { [weak self] level in
+            guard let self, self.isInTaskbarMode else { return }
+            self.handleMotionLevel(level)
+        }
+        backgroundMonitor.onConnected = { [weak self] in
+            guard let self, self.isInTaskbarMode else { return }
+            self.completeBackgroundHandoff()
+        }
+    }
+
+    private func updateBackgroundActivity() {
+        let shouldHold = !manager.state.cameras.isEmpty
+        if shouldHold && backgroundActivity == nil {
+            backgroundActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                reason: "Live nursery monitoring and background sound/movement notifications"
+            )
+        } else if !shouldHold, let activity = backgroundActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            backgroundActivity = nil
+        }
+    }
+
     private func bootGo2rtc() async {
         setStatus(kind: "connecting", text: "Starting streamer…")
         do {
             try await manager.start()
             syncCameraUI(reloadStream: false)
-            let url = manager.playerURL(streamName: activeStreamName)
-            webView.load(URLRequest(url: url))
             if manager.state.cameras.isEmpty {
+                let url = manager.playerURL(streamName: nil)
+                webView.load(URLRequest(url: url))
                 setStatus(kind: "idle", text: "Sign in to Tuya Smart")
+            } else if isInTaskbarMode, let stream = activeStreamName {
+                // Start native background monitoring directly without ever opening the main window
+                backgroundMonitor.start(
+                    rtspPort: manager.rtspPort,
+                    streamName: stream,
+                    playAudio: !muted,
+                    volumePercent: volumeMeterSlider.volume,
+                    detectMotion: motionAlertEnabled
+                )
+            } else {
+                let url = manager.playerURL(streamName: activeStreamName)
+                webView.load(URLRequest(url: url))
             }
         } catch {
             setStatus(kind: "error", text: error.localizedDescription)
@@ -706,7 +769,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     // MARK: - Native Window, Toolbar & Bottom Control Bar
 
-    private func setupWindow() {
+    private func setupWindow(showImmediately: Bool) {
         let contentRect = NSRect(origin: .zero, size: defaultNormalSize)
         window = NSWindow(
             contentRect: contentRect,
@@ -813,8 +876,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         ]
         NSLayoutConstraint.activate(normalLayoutConstraints)
 
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if showImmediately {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     private func buildTitlebarAccessory() {
@@ -1472,6 +1537,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let accountItem = NSMenuItem(title: "Tuya Account…", action: #selector(openAccountModal), keyEquivalent: ",")
         accountItem.target = self
         menu.addItem(accountItem)
+
+        startInMenuBarItem = NSMenuItem(title: "Start in Menu Bar Only", action: #selector(toggleStartInMenuBarOnly), keyEquivalent: "")
+        startInMenuBarItem.target = self
+        menu.addItem(startInMenuBarItem)
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "Quit Babyline Monitor", action: #selector(quitApp), keyEquivalent: "q")
@@ -1560,8 +1629,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         reconnectBtn.isEnabled = configured
         rtspBtn.isEnabled = configured
 
+        updateBackgroundActivity()
+
         if reloadStream {
-            if playerLoaded {
+            if isInTaskbarMode {
+                if let stream = activeStreamName {
+                    backgroundMonitor.start(
+                        rtspPort: manager.rtspPort,
+                        streamName: stream,
+                        playAudio: !muted,
+                        volumePercent: volumeMeterSlider.volume,
+                        detectMotion: motionAlertEnabled
+                    )
+                } else {
+                    backgroundMonitor.stop()
+                    setStatus(kind: "idle", text: "Sign in to Tuya Smart")
+                }
+            } else if playerLoaded {
                 let src = activeStreamName ?? ""
                 let escaped = src.replacingOccurrences(of: "'", with: "\\'")
                 webView.evaluateJavaScript("window.playerApi?.loadStream('\(escaped)')", completionHandler: nil)
@@ -1663,7 +1747,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
 
         statusHeaderItem?.title = "\(activeCamera?.name ?? "Babyline 8.4") — \(statusText)"
-        toggleWindowItem?.title = window?.isVisible == true ? "Hide Monitor" : "Show Monitor"
+        toggleWindowItem?.title = (window?.isVisible == true && !isInTaskbarMode) ? "Hide to Menu Bar" : "Show Monitor"
+        startInMenuBarItem?.state = startInMenuBarOnly ? .on : .off
         floatOnTopItem?.state = alwaysOnTop ? .on : .off
         miniModeItem?.state = miniMode ? .on : .off
         muteItem?.title = muted ? "Unmute Audio" : "Mute Audio"
@@ -1696,9 +1781,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if isQuitting { return true }
-        stopPtzImmediately()
-        window.orderOut(nil)
-        updateMenuBarUI()
+        enterTaskbarMode()
         return false
     }
 
@@ -1712,9 +1795,98 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
     }
 
+    private func enterTaskbarMode() {
+        stopPtzImmediately()
+        if alertsPopover?.isShown == true { alertsPopover.performClose(nil) }
+        if ptzPopover?.isShown == true { ptzPopover.performClose(nil) }
+
+        foregroundHandoffWork?.cancel()
+        foregroundHandoffWork = nil
+        backgroundHandoffWork?.cancel()
+        backgroundHandoffWork = nil
+
+        isInTaskbarMode = true
+        window.orderOut(nil)
+
+        // Always drop cleanly to taskbar/menu-bar-only mode (no Dock icon) when main window is closed
+        if NSApp.activationPolicy() != .accessory {
+            NSApp.setActivationPolicy(.accessory)
+        }
+
+        if let stream = activeStreamName {
+            // Start native Swift RTSP monitor silently first so go2rtc keeps Tuya WebRTC warm with zero echo
+            backgroundMonitor.start(
+                rtspPort: manager.rtspPort,
+                streamName: stream,
+                playAudio: false,
+                volumePercent: volumeMeterSlider.volume,
+                detectMotion: motionAlertEnabled
+            )
+            // Fallback handoff timer in case WebRTC was mid-reconnect
+            let work = DispatchWorkItem { [weak self] in
+                self?.completeBackgroundHandoff()
+            }
+            backgroundHandoffWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+        } else {
+            backgroundMonitor.stop()
+        }
+
+        updateMenuBarUI()
+    }
+
+    private func completeBackgroundHandoff() {
+        guard isInTaskbarMode else { return }
+        backgroundHandoffWork?.cancel()
+        backgroundHandoffWork = nil
+        if playerLoaded {
+            webView.evaluateJavaScript("window.playerApi?.pauseForBackground()", completionHandler: nil)
+        }
+        backgroundMonitor.updateAudio(playAudio: !muted, volumePercent: volumeMeterSlider.volume)
+    }
+
     private func showMainWindow() {
+        let wasInTaskbar = isInTaskbarMode || !window.isVisible
+        backgroundHandoffWork?.cancel()
+        backgroundHandoffWork = nil
+        foregroundHandoffWork?.cancel()
+        foregroundHandoffWork = nil
+
+        isInTaskbarMode = false
+        // Mute native background audio immediately before resuming WebView so there is never an echo
+        backgroundMonitor.updateAudio(playAudio: false, volumePercent: volumeMeterSlider.volume)
+
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isInTaskbarMode else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            self.window.makeKeyAndOrderFront(nil)
+        }
+
+        if wasInTaskbar, let stream = activeStreamName {
+            if playerLoaded {
+                let escaped = stream.replacingOccurrences(of: "'", with: "\\'")
+                webView.evaluateJavaScript("window.playerApi?.loadStream('\(escaped)')", completionHandler: nil)
+                let vol = Int(volumeMeterSlider.volume.rounded())
+                webView.evaluateJavaScript("window.playerApi?.setVolume(\(vol)); window.playerApi?.setMuted(\(muted ? "true" : "false"))", completionHandler: nil)
+            } else {
+                webView.load(URLRequest(url: manager.playerURL(streamName: stream)))
+            }
+            // Keep backgroundMonitor silently holding go2rtc producer briefly until WebView reports live
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.isInTaskbarMode else { return }
+                self.backgroundMonitor.stop()
+            }
+            foregroundHandoffWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+        } else if !isInTaskbarMode {
+            backgroundMonitor.stop()
+        }
+
         updateMenuBarUI()
     }
 
@@ -1749,12 +1921,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     @objc private func toggleWindowVisibility() {
-        if window.isVisible {
-            window.orderOut(nil)
-            updateMenuBarUI()
+        if window.isVisible && !isInTaskbarMode {
+            enterTaskbarMode()
         } else {
             showMainWindow()
         }
+    }
+
+    @objc private func toggleStartInMenuBarOnly() {
+        startInMenuBarOnly.toggle()
+        saveAlertPreferences()
+        updateMenuBarUI()
     }
 
     private func applyAlwaysOnTop(_ enabled: Bool) {
@@ -1849,14 +2026,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     @objc private func toggleMute() {
         muted.toggle()
-        webView.evaluateJavaScript("window.playerApi?.setMuted(\(muted ? "true" : "false"))", completionHandler: nil)
+        if isInTaskbarMode {
+            backgroundMonitor.updateAudio(playAudio: !muted, volumePercent: volumeMeterSlider.volume)
+        } else {
+            webView.evaluateJavaScript("window.playerApi?.setMuted(\(muted ? "true" : "false"))", completionHandler: nil)
+        }
         updateControlsAppearance()
         updateMenuBarUI()
     }
 
     private func applyVolumeChange(_ val: Int) {
         muted = (val == 0)
-        webView.evaluateJavaScript("window.playerApi?.setVolume(\(val))", completionHandler: nil)
+        if isInTaskbarMode {
+            backgroundMonitor.updateAudio(playAudio: !muted, volumePercent: Double(val))
+        } else {
+            webView.evaluateJavaScript("window.playerApi?.setVolume(\(val))", completionHandler: nil)
+        }
         updateControlsAppearance()
         updateMenuBarUI()
     }
@@ -1875,6 +2060,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             alertChimeEnabled = d.bool(forKey: "AlertChimeEnabled")
         }
         ptzInvertControls = d.bool(forKey: "PTZInvertControls")
+        startInMenuBarOnly = d.bool(forKey: "StartInMenuBarOnly")
     }
 
     private func saveAlertPreferences() {
@@ -1885,6 +2071,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         d.set(motionThreshold, forKey: "AlertMotionThreshold")
         d.set(alertChimeEnabled, forKey: "AlertChimeEnabled")
         d.set(ptzInvertControls, forKey: "PTZInvertControls")
+        d.set(startInMenuBarOnly, forKey: "StartInMenuBarOnly")
     }
 
     @objc private func toggleAlertsPopover() {
@@ -2064,6 +2251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         motionAlertEnabled = enabled
         motionAlertSwitch?.state = enabled ? .on : .off
         motionMeterSlider?.isAlertEnabled = enabled
+        backgroundMonitor.updateMotionDetection(enabled: enabled)
         if enabled {
             requestNotificationPermission()
         } else {
@@ -2108,7 +2296,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     @objc private func reconnectStream() {
-        webView.evaluateJavaScript("window.playerApi?.reconnect()", completionHandler: nil)
+        if isInTaskbarMode {
+            if let stream = activeStreamName {
+                backgroundMonitor.start(
+                    rtspPort: manager.rtspPort,
+                    streamName: stream,
+                    playAudio: !muted,
+                    volumePercent: volumeMeterSlider.volume,
+                    detectMotion: motionAlertEnabled
+                )
+            }
+        } else {
+            webView.evaluateJavaScript("window.playerApi?.reconnect()", completionHandler: nil)
+        }
     }
 
     @objc private func copyRtspURL() {
@@ -2202,7 +2402,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         if alertChimeEnabled {
             NSSound(named: NSSound.Name("Glass"))?.play()
         }
-        NSApp.requestUserAttention(.informationalRequest)
+        if !isInTaskbarMode {
+            NSApp.requestUserAttention(.informationalRequest)
+        }
         postNotification(title: activeCamera?.name ?? "Babyline 8.4", body: body)
     }
 
@@ -2235,20 +2437,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         case "playerReady":
             playerLoaded = true
             let vol = Int(volumeMeterSlider.volume.rounded())
-            webView.evaluateJavaScript("window.playerApi?.setVolume(\(vol))", completionHandler: nil)
+            webView.evaluateJavaScript("window.playerApi?.setVolume(\(vol)); window.playerApi?.setMuted(\(muted ? "true" : "false"))", completionHandler: nil)
 
         case "status":
+            guard !isInTaskbarMode else { return }
             let kind = (body["kind"] as? String) ?? "idle"
             let text = (body["text"] as? String) ?? ""
             setStatus(kind: kind, text: text)
+            if kind == "live" && backgroundMonitor.isRunning {
+                foregroundHandoffWork?.cancel()
+                foregroundHandoffWork = nil
+                backgroundMonitor.stop()
+            }
 
         case "audioState":
+            guard !isInTaskbarMode else { return }
             if let m = body["muted"] as? Bool { muted = m }
             if let v = body["volume"] as? Int { volumeMeterSlider.volume = Double(v) }
             updateControlsAppearance()
             updateMenuBarUI()
 
         case "audioLevel":
+            guard !isInTaskbarMode else { return }
             if let lvl = body["level"] as? Double {
                 handleAudioLevel(lvl)
             } else if let lvlInt = body["level"] as? Int {
@@ -2256,6 +2466,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             }
 
         case "motionLevel":
+            guard !isInTaskbarMode else { return }
             if let lvl = body["level"] as? Double {
                 handleMotionLevel(lvl)
             } else if let lvlInt = body["level"] as? Int {
@@ -2325,6 +2536,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
         completionHandler([.banner, .sound, .list])
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        Task { @MainActor in
+            self.showMainWindow()
+        }
+        completionHandler()
     }
 
     func webView(

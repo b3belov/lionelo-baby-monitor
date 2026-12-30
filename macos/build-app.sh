@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Babyline Monitor"
-APP_VERSION="${APP_VERSION:-1.3.1}"
+APP_VERSION="${APP_VERSION:-1.4.0}"
 APP_VERSION="${APP_VERSION#v}"
 BUNDLE_ID="com.lionelo.babyline-monitor"
 DIST_DIR="$ROOT_DIR/dist"
@@ -37,8 +37,13 @@ swiftc \
   -framework UserNotifications \
   -framework CryptoKit \
   -framework Security \
+  -framework AVFoundation \
+  -framework CoreMedia \
+  -framework CoreVideo \
+  -framework VideoToolbox \
   "$ROOT_DIR/macos/TuyaService.swift" \
   "$ROOT_DIR/macos/TuyaPTZController.swift" \
+  "$ROOT_DIR/macos/BackgroundMonitor.swift" \
   "$ROOT_DIR/macos/ConnectSheetController.swift" \
   "$ROOT_DIR/macos/BabylineMonitor.swift" \
   -o "$MACOS_DIR/BabylineMonitor"
@@ -73,7 +78,7 @@ cat > "$CONTENTS/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key>
   <string>$APP_VERSION</string>
   <key>CFBundleVersion</key>
-  <string>5</string>
+  <string>6</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
