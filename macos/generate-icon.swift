@@ -14,7 +14,7 @@ func color(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0) -> CGCo
     CGColor(red: r, green: g, blue: b, alpha: a)
 }
 
-/// Apple continuous-corner squircle path (matches macOS Big Sur / Sonoma / Sequoia Dock icons).
+/// Apple continuous-corner squircle path (matches macOS Big Sur / Sonoma / Sequoia / Tahoe Dock icons).
 func makeAppleSquirclePath(in rect: CGRect) -> CGPath {
     let x = rect.minX
     let y = rect.minY
@@ -78,35 +78,6 @@ func makeAppleSquirclePath(in rect: CGRect) -> CGPath {
     return p
 }
 
-/// Smooth rounded trapezoid for the right lens cone of a flat macOS SF-Symbol camera glyph.
-func makeRoundedConePath(in tile: CGRect) -> CGPath {
-    let tx = tile.minX
-    let ty = tile.minY
-    let tw = tile.width
-    let th = tile.height
-
-    let leftX = tx + tw * 0.652
-    let rightX = tx + tw * 0.840
-    let midY = ty + th * 0.50
-    let leftHalfH = th * 0.082
-    let rightHalfH = th * 0.168
-    let r = tw * 0.036
-
-    let p1 = CGPoint(x: leftX, y: midY + leftHalfH)
-    let p2 = CGPoint(x: rightX, y: midY + rightHalfH)
-    let p3 = CGPoint(x: rightX, y: midY - rightHalfH)
-    let p4 = CGPoint(x: leftX, y: midY - leftHalfH)
-
-    let path = CGMutablePath()
-    path.move(to: CGPoint(x: (p4.x + p1.x) / 2, y: (p4.y + p1.y) / 2))
-    path.addArc(tangent1End: p1, tangent2End: p2, radius: r)
-    path.addArc(tangent1End: p2, tangent2End: p3, radius: r * 1.15)
-    path.addArc(tangent1End: p3, tangent2End: p4, radius: r * 1.15)
-    path.addArc(tangent1End: p4, tangent2End: p1, radius: r)
-    path.closeSubpath()
-    return path
-}
-
 func renderIcon(size: Int) -> Data {
     let s = CGFloat(size)
     let cs = CGColorSpaceCreateDeviceRGB()
@@ -131,7 +102,7 @@ func renderIcon(size: Int) -> Data {
     let tile = CGRect(x: margin, y: margin, width: s - margin * 2, height: s - margin * 2)
     let tilePath = makeAppleSquirclePath(in: tile)
 
-    // 1. Soft canonical macOS Dock drop shadow
+    // 1. Canonical soft macOS Dock drop shadow
     ctx.saveGState()
     ctx.setShadow(
         offset: CGSize(width: 0, height: -s * 0.014),
@@ -143,7 +114,7 @@ func renderIcon(size: Int) -> Data {
     ctx.fillPath()
     ctx.restoreGState()
 
-    // 2. Clean pure white macOS tile (subtle bottom luminance falloff like Apple Home / Photos / Calendar)
+    // 2. Crisp white macOS porcelain tile (matches Apple Home / Photos / Calendar)
     ctx.saveGState()
     ctx.addPath(tilePath)
     ctx.clip()
@@ -152,7 +123,7 @@ func renderIcon(size: Int) -> Data {
         colorsSpace: cs,
         colors: [
             color(1.00, 1.00, 1.00),
-            color(0.975, 0.980, 0.990)
+            color(0.965, 0.972, 0.985)
         ] as CFArray,
         locations: [0.0, 1.0]
     ) {
@@ -164,36 +135,33 @@ func renderIcon(size: Int) -> Data {
         )
     }
 
-    // 3. Crisp flat Apple System Blue (#007AFF) video camera glyph
-    let appleBlue = color(0.0, 0.478, 1.0, 1.0)
-    let bodyRect = CGRect(
-        x: tile.minX + tile.width * 0.160,
-        y: tile.minY + tile.height * 0.295,
-        width: tile.width * 0.455,
-        height: tile.height * 0.410
-    )
-    let bodyPath = CGPath(
-        roundedRect: bodyRect,
-        cornerWidth: tile.width * 0.105,
-        cornerHeight: tile.width * 0.105,
-        transform: nil
-    )
-    let conePath = makeRoundedConePath(in: tile)
+    // 3. Official Apple SF Symbol "video.fill" rendered as crisp flat Apple System Blue (#007AFF)
+    let appleBlue = NSColor(srgbRed: 0.0, green: 0.478, blue: 1.0, alpha: 1.0)
+    let symConfig = NSImage.SymbolConfiguration(pointSize: tile.width * 0.44, weight: .regular)
+        .applying(NSImage.SymbolConfiguration(paletteColors: [appleBlue]))
 
-    ctx.setFillColor(appleBlue)
-    ctx.addPath(bodyPath)
-    ctx.fillPath()
-    ctx.addPath(conePath)
-    ctx.fillPath()
+    if let rawSym = NSImage(systemSymbolName: "video.fill", accessibilityDescription: "Babyline Monitor"),
+       let sym = rawSym.withSymbolConfiguration(symConfig) {
+        let symSize = sym.size
+        // Scale glyph to fill ~68% of tile width cleanly (canonical Apple FaceTime optical proportion)
+        let targetW = tile.width * 0.68
+        let scale = targetW / max(1, symSize.width)
+        let drawW = symSize.width * scale
+        let drawH = symSize.height * scale
+        let drawRect = CGRect(
+            x: tile.midX - drawW / 2 - tile.width * 0.014,
+            y: tile.midY - drawH / 2,
+            width: drawW,
+            height: drawH
+        )
 
-    // Minimal clean white optical lens cutout inside camera body
-    let lensCenter = CGPoint(x: bodyRect.midX, y: bodyRect.midY)
-    let lensR = bodyRect.height * 0.24
-    let lensRect = CGRect(x: lensCenter.x - lensR, y: lensCenter.y - lensR, width: lensR * 2, height: lensR * 2)
-    ctx.setFillColor(color(1, 1, 1, 1))
-    ctx.fillEllipse(in: lensRect)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        sym.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+        NSGraphicsContext.restoreGraphicsState()
+    }
 
-    // Subtle hairline edge so white tile stays crisp on light wallpapers & Finder windows
+    // Subtle hairline edge so white tile stays defined on light wallpapers & Finder
     ctx.addPath(tilePath)
     ctx.setStrokeColor(color(0, 0, 0, 0.06))
     ctx.setLineWidth(max(1.0, s * 0.004))
